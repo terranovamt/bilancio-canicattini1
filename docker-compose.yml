@@ -6,6 +6,8 @@ services:
     restart: unless-stopped
     init: true
     user: "${PUID:-1000}:${PGID:-1000}"
+    group_add:
+      - "${AGESCI_FILES_GID:-${PGID:-1000}}"
     shm_size: 1gb
     env_file:
       - .env
@@ -14,6 +16,7 @@ services:
     volumes:
       - ./data:/data
       - ./scontrini:/scontrini
+      - "${AGESCI_RECEIPTS_HOST_DIR:-./scontrini}:/agesci-scontrini"
     healthcheck:
       test:
         [
