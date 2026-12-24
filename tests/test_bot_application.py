@@ -75,6 +75,19 @@ def make_settings() -> Settings:
 
 
 class BotApplicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_api_and_polling_requests_force_ipv4(self) -> None:
+        application = create_application(make_settings(), Mock())
+        try:
+            self.assertEqual(len(application.bot._request), 2)
+            for request in application.bot._request:
+                self.assertEqual(
+                    request._client._transport._pool._local_address,
+                    "0.0.0.0",
+                )
+        finally:
+            for request in application.bot._request:
+                await request.shutdown()
+
     async def test_ledger_totals_are_admin_only_for_live_and_cached_summaries(self) -> None:
         from bilancio.client import AccountLedger
 

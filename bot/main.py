@@ -59,7 +59,7 @@ def main() -> None:
         analyzer=analyzer,
         bilancio_client=bilancio_client,
     )
-    application.run_polling(allowed_updates=None)
+    application.run_polling(allowed_updates=None, bootstrap_retries=-1)
 
 
 if __name__ == "__main__":

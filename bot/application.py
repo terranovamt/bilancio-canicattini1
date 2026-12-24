@@ -8,6 +8,7 @@ from datetime import date, datetime, time as day_time, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
 from telegram import (
     BotCommand,
     BotCommandScopeChat,
@@ -31,6 +32,7 @@ from telegram.ext import (
     TypeHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 from bot import messages as texts
 from bot.access import is_authorized_user
@@ -143,6 +145,14 @@ async def configure_bot_menu(application: Application) -> None:
     await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 
 
+def _ipv4_telegram_request() -> HTTPXRequest:
+    transport = httpx.AsyncHTTPTransport(
+        local_address="0.0.0.0",
+        limits=httpx.Limits(max_connections=256),
+    )
+    return HTTPXRequest(httpx_kwargs={"transport": transport})
+
+
 def create_application(
     settings: Settings,
     database: Database,
@@ -153,6 +163,8 @@ def create_application(
     application = (
         Application.builder()
         .token(settings.bot_token)
+        .request(_ipv4_telegram_request())
+        .get_updates_request(_ipv4_telegram_request())
         .concurrent_updates(ResponsiveUpdateProcessor())
         .post_init(configure_bot_menu)
         .build()
