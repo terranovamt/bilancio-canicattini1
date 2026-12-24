@@ -99,7 +99,7 @@ class ExpenseRetryService:
                 self._database.remove_retry,
                 entry.expense_id,
             )
-            pending_path = stored.payload.get("pending_path")
+            pending_path = stored.payload.get("pending_path") if stored is not None else None
             if isinstance(pending_path, str):
                 try:
                     await asyncio.to_thread(self._pending_store.delete, pending_path)

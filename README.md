@@ -126,7 +126,14 @@ Il vecchio `/testspesa` è stato rimosso per non confondere una prova con un ins
 
 Inviando una foto o un PDF, invece, la direzione è già **Uscita**. Il bot prova prima un OCR locale e poi Gemini. I valori letti (descrizione, data, importo) sono mostrati **tutti insieme** in un solo messaggio: premi **✅ Conferma** se sono giusti, oppure **📅 Data**, **💶 Importo** o **✏️ Descrizione** per scrivere la correzione e tornare a quel riepilogo. Se un valore non è stato letto, il bot chiede come testo **solo quelli mancanti**. Nessun dato passa alla cassa senza la tua conferma. Dopo cassa e tipologia il riepilogo finale salva solo con **✅ Accetta**; **✏️ Modifica** permette di cambiare dati, cassa, tipologia o nota. Cambiare cassa richiede di scegliere di nuovo la tipologia; una data in un altro anno scout richiede di nuovo cassa e tipologia. Unità e categoria del portale non sono modificabili: si usa l'unità predefinita della cassa. Se l'analisi fallisce, anche per timeout, ricevi un avviso e compili gli stessi tre campi a mano, poi scegli cassa e tipologia senza dover selezionare di nuovo Uscita. File e stato per il recupero manuale vengono conservati prima di avviare l'AI. L'attesa totale dell'analisi è limitata da `GEMINI_TIMEOUT_SECONDS` (oppure `LOCAL_VISION_TIMEOUT_SECONDS` per compatibilità). Il file resta temporaneamente sul NAS: compare nell'archivio `scontrini` quando avvii il salvataggio, con i dati e la cassa scelti. `/annulla` elimina la copia temporanea, non le ricevute già archiviate. La compilazione a mano mantiene la modalità con cui hai inviato la ricevuta. Questo percorso è disponibile agli stessi utenti autorizzati che possono inviare scontrini, anche se Gemini non è configurato. Fuori dal percorso manuale dell'amministratore, un'uscita senza file resta bloccata, anche nei ritentativi della coda.
 
-Se invii più foto insieme in un album Telegram, ogni foto viene trattata come una ricevuta distinta e inserita subito in una coda persistente. Il bot le elabora nell'ordine ricevuto, una alla volta, senza rispondere che c'è già un'operazione in corso per le altre foto dell'album. Completa o annulla la ricevuta attiva per passare alla successiva; la coda resta disponibile anche se il bot viene riavviato.
+Puoi inviare **più scontrini di seguito**, come album o come foto singole, anche mentre ne stai controllando un altro. Ogni foto è uno scontrino diverso.
+
+1. Invia le foto. Il bot risponde subito e le mette in coda; per un album manda un solo avviso.
+2. Controlla il primo scontrino. Intanto il bot legge già quello successivo.
+3. Premi **✅ Accetta** oppure **Annulla**: il bot passa da solo allo scontrino seguente e ti dice quanti ne restano.
+4. Per togliere quelli non ancora aperti premi **☰ Altro → ⏳ Operazioni in attesa → 🗑️ Togli gli scontrini in coda**. Lo scontrino che stai controllando non cambia.
+
+La coda resta salvata anche se il bot si riavvia. Se Telegram non consegna un file, il bot lo tiene in coda e riprova da solo finché la rete torna. Se invece il file non è utilizzabile, ti avvisa, lo toglie dalla coda e passa al successivo.
 
 ### Attesa dell'analisi immagini
 
@@ -170,24 +177,24 @@ L'amministratore può consultare **Amministrazione → 📊 Stato API** oppure `
 
 Nel menu Amministrazione resta **Versione e aggiornamenti**; **Installa aggiornamento** è dentro quella schermata, senza un secondo pulsante duplicato nel menu. Restano il comando `/aggiorna`, la conferma prima dell'installazione e il pulsante nelle notifiche di nuova versione.
 
-I menu fissi hanno **due pulsanti per riga**. Per l'admin, nel menu principale **Amministrazione** è affiancato da **Stato API**. Dentro Amministrazione le coppie sono: Inserisci a mano / Stato API, Versione e aggiornamenti / Modalità prova, Verifica collegamento / Aggiorna casse e tipologie, Pulisci cronologia / Menu principale. **Annulla operazione** compare da sola quando serve; l'ultima riga contiene sempre **⌨️ Nascondi tastiera**. I messaggi generati premendo i pulsanti restano in chat. La disposizione è consultabile nelle [anteprime](docs/PREVIEW_MESSAGGI_TELEGRAM.md).
+Il menu fisso in basso occupa **solo due righe**: Nuovo scontrino / Nuova entrata e Riepilogo / ☰ Altro. Il resto si apre con **☰ Altro**, con pulsanti dentro il messaggio che non coprono la chat. La disposizione è consultabile nelle [anteprime](docs/PREVIEW_MESSAGGI_TELEGRAM.md).
 
-**Annulla operazione** compare nel menu principale solo se c'è un inserimento in corso, non per gli elementi già nella coda dei ritentativi. Durante la lettura di uno scontrino puoi anche annullare direttamente dal messaggio di avanzamento; il bot non invia un secondo avviso solo per aggiornare il menu. Aprire il menu o usare `/start` rilegge lo stato persistente, anche dopo un riavvio. Restano il comando `/annulla` e i pulsanti «Annulla» nei riepiloghi; durante una lavorazione lunga le azioni che modificano lo stato restano sequenziali.
+**Annulla operazione** compare in **☰ Altro** solo se c'è un inserimento in corso. Durante la lettura di uno scontrino puoi annullare anche dal messaggio di avanzamento. Restano il comando `/annulla` e i pulsanti «Annulla» nei messaggi dell'inserimento.
 
 ### Menu e opzioni contabili
 
 Per usare il bot non occorre ricordare i comandi:
 
-1. Su Telegram premi **Avvia**, oppure invia `/start` una volta. Al posto della tastiera del telefono compare il **menu fisso in basso**; dopo un aggiornamento del bot invia `/start` una volta per vedere il menu nuovo.
-2. Premi un pulsante del menu in basso: **📷 Nuovo scontrino**, **💰 Nuova entrata**, **📊 Riepilogo**, **📋 Ultime operazioni**, **⏳ Operazioni in attesa**, **❓ Aiuto** o **✖️ Annulla operazione**. Il pulsante premuto compare in chat come un tuo messaggio e il bot risponde con un nuovo messaggio: è il funzionamento normale di Telegram. Per scrivere un testo usa l'icona della tastiera accanto al campo del messaggio.
-3. Se sei amministratore, **⚙️ Amministrazione** sostituisce la stessa tastiera in basso con **✍️ Inserisci a mano** e gli strumenti di gestione, tutti protetti dai permessi. **💰 Nuova entrata** resta nel menu principale per tutti gli utenti autorizzati. La modalità prova/reale è indicata per tutti.
-4. Nella tastiera amministratore premi **🏠 Menu principale** per ripristinare quella principale. Negli strumenti resta anche **⬅️ Indietro**. Cambiare menu non cancella i dati di un inserimento già aperto.
-5. Per interrompere un inserimento premi **Annulla** nel suo messaggio, oppure **✖️ Annulla operazione** nel menu in basso.
-6. Per liberare spazio sotto la chat premi **⌨️ Nascondi tastiera**. Per mostrarla di nuovo invia `/start`.
+1. Su Telegram premi **Avvia**, oppure invia `/start`. Compare il menu in basso. Dopo l'aggiornamento il bot sostituisce da solo il vecchio menu grande, al tuo primo messaggio o pulsante.
+2. Premi **📷 Nuovo scontrino**, **💰 Nuova entrata** o **📊 Riepilogo**. Il pulsante premuto compare in chat come un tuo messaggio: è il funzionamento normale di Telegram.
+3. Premi **☰ Altro** per **📋 Ultime operazioni**, **⏳ Operazioni in attesa**, **❓ Aiuto** e **⌨️ Nascondi tastiera**. Se sei amministratore trovi anche **⚙️ Amministrazione**, protetta dai permessi.
+4. Premi **⬅️ Indietro** per tornare alla schermata precedente. Cambiare menu non cancella un inserimento aperto.
+5. Per interrompere un inserimento premi **Annulla** nel suo messaggio, oppure **☰ Altro → ✖️ Annulla operazione**.
+6. Per chiudere il menu in basso usa l'icona accanto al campo del messaggio; la stessa icona lo riapre. Se hai premuto **⌨️ Nascondi tastiera**, invia `/start` per riaverlo.
 
 In **Amministrazione** trovi modalità prova, verifica del collegamento, aggiornamento casse e tipologie, versione e aggiornamenti del bot, pulizia della cronologia. **Attiva modalità prova** disabilita i salvataggi nel portale per tutti i nuovi inserimenti; **Torna ai salvataggi reali** ripristina il funzionamento normale. Installazione degli aggiornamenti e pulizia mantengono le proprie conferme. Versione attiva e disponibile si consultano da **Versione e aggiornamenti**.
 
-Le schermate del menu, l'aiuto e `/start` possono rispondere durante l'analisi AI o le attese del portale; le azioni che modificano dati restano elaborate una alla volta per evitare sovrapposizioni. Restano possibili i normali tempi di risposta della rete Telegram. I comandi scritti rimangono disponibili come alternativa, compresi `/help`, `/manual` e `/entrata`.
+Le schermate del menu, l'aiuto e l'invio di nuove foto rispondono anche durante l'analisi AI o le attese del portale. Le attese di una persona non bloccano le altre. Se stai già salvando un dato e ne invii un altro, il bot ti avvisa subito che sta lavorando e non considera il secondo messaggio: ripetilo appena ha finito. Restano possibili i normali tempi di risposta della rete Telegram. I comandi scritti rimangono disponibili, compresi `/help`, `/manual` e `/entrata`.
 
 ### Avvisi Git ogni 10 minuti
 

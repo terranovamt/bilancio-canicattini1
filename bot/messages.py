@@ -80,13 +80,14 @@ MENU_HELP = (
     "cambiare un dato, la cassa, la tipologia o la nota. Non salvo nulla prima di «Accetta». "
     "Solo in modalità PROVA non salvo nel portale.\n\n"
     "📊 Riepilogo: consulta i saldi delle casse.\n"
-    "📋 Ultime operazioni: controlla le tue registrazioni.\n"
-    "⏳ Operazioni in attesa: consulta gli elementi da riprovare o verificare.\n\n"
+    "☰ Altro: trovi 📋 Ultime operazioni, ⏳ Operazioni in attesa e ❓ Aiuto.\n\n"
     "Aprire il menu non annulla un inserimento in corso. Per interromperlo "
-    "premi «Annulla operazione»."
+    "premi «Annulla» nel suo messaggio oppure «☰ Altro» → «Annulla operazione».\n\n"
+    "Puoi inviare più scontrini di seguito, anche mentre ne controlli uno: "
+    "li tengo in coda e li leggo uno alla volta."
 )
 MENU_ADMIN_HELP = (
-    "\n\nIn ⚙️ Amministrazione trovi:\n"
+    "\n\nIn «☰ Altro» → ⚙️ Amministrazione trovi:\n"
     "✍️ Inserisci a mano: registra un’entrata o un’uscita senza foto.\n"
     "Alla fine controlli il riepilogo e registri solo con «Accetta».\n"
     "🧪 Lì puoi anche attivare o disattivare la modalità prova."
@@ -99,7 +100,7 @@ MENU_RECEIPT = (
 )
 MENU_ADMIN = "⚙️ Strumenti amministratore\n\nScegli un’operazione."
 MENU_PLACEHOLDER = "Scegli dal menu o invia una foto"
-MENU_UNKNOWN = "Questo pulsante non è disponibile. Usa il menu in basso."
+MENU_UNKNOWN = "Questo pulsante non è disponibile. Usa il menu in basso o invia /start."
 MENU_RETRY = "🔄 Riprova operazioni"
 MENU_RECEIPT_BUTTON = "📷 Nuovo scontrino"
 MENU_MANUAL_BUTTON = "✍️ Inserisci a mano"
@@ -117,9 +118,12 @@ RECEIPT_PREVIEW_FAILED = (
     "⚠️ Non riesco a mostrarti la ricevuta qui. Controlla il file che hai inviato "
     "prima di confermare i dati; non ho registrato nulla."
 )
-OPERATION_MENU_ACTIVE = "⏳ Operazione in corso. Puoi annullarla dal menu."
-OPERATION_MENU_FINISHED = "Operazione conclusa: menu aggiornato."
-OPERATION_MENU_FAILED = "❌ Non riesco a verificare l'operazione in corso per aggiornare il menu."
+MENU_MORE_BUTTON = "☰ Altro"
+MENU_MORE = "☰ Altro\n\nScegli cosa vuoi vedere."
+MENU_COMPACT_NOTICE = (
+    "✨ Ho rimpicciolito il menu in basso: ora occupa due righe. "
+    "Tutto il resto è in «☰ Altro»."
+)
 MENU_ADMIN_BUTTON = "⚙️ Amministrazione"
 MENU_HEALTH_BUTTON = "🔌 Verifica collegamento"
 MENU_OPTIONS_BUTTON = "🔄 Aggiorna casse e tipologie"
@@ -266,8 +270,39 @@ STATUS_WORKING = "⏳ in corso"
 
 RECEIPT_PROGRESS = "📷 Ricevuto! Lo leggo subito…"
 RECEIPT_ALBUM_QUEUED = (
-    "📥 Ho ricevuto la foto dell'album. Elaborerò le foto una alla volta."
+    "📥 Album ricevuto. Leggo le foto una alla volta: ogni foto è uno scontrino diverso."
 )
+RECEIPT_QUEUED = (
+    "📥 Ricevuto e messo in coda: lo leggo appena finiamo quello in corso.\n"
+    "Scontrini in attesa: {count}."
+)
+RECEIPT_NEXT_READY = "📷 Passiamo al prossimo scontrino: l'ho già letto."
+RECEIPT_REMAINING = "\n📥 Dopo questo ne restano {count}."
+RECEIPT_TRANSFER_RETRY = (
+    "⚠️ Telegram non mi ha ancora consegnato il file. L'ho tenuto in coda e riprovo io: "
+    "non serve inviarlo di nuovo."
+)
+RECEIPT_PROCESSING_FAILED = (
+    "❌ Non sono riuscito a elaborare uno scontrino dopo più tentativi e l'ho tolto dalla coda. "
+    "Non ho registrato nulla: invialo di nuovo."
+)
+ANALYSIS_STILL_RUNNING = (
+    "⏳ Sto ancora leggendo lo scontrino. Appena finisco ti mostro i dati; "
+    "per fermarmi premi «Annulla» nel messaggio sopra."
+)
+RESTART_RECEIPT_LOST = (
+    "⚠️ Il bot si è riavviato mentre leggeva uno scontrino. Non ho registrato nulla: "
+    "invialo di nuovo."
+)
+SUBMISSION_INTERRUPTED = (
+    "⚠️ Il salvataggio si è interrotto e non so se è andato a buon fine. "
+    "Controlla i dati e premi di nuovo «Accetta»: prima di salvare cerco nel portale "
+    "un'operazione uguale, per non inserirla due volte. "
+    "Se un dato è sbagliato, correggilo poi nel portale.\n\n"
+)
+PHOTOS_WAITING = "📥 Scontrini ancora da leggere: {count}."
+PHOTOS_CLEARED = "🗑️ Ho tolto dalla coda gli scontrini da leggere: {count}. Quello in corso non cambia."
+CLEAR_PHOTOS_BUTTON = "🗑️ Togli gli scontrini in coda"
 CORRECTED_COPY_FAILED = (
     "⚠️ Ho conservato la ricevuta originale, ma non sono riuscito a salvare "
     "la copia corretta. L'operazione prosegue con l'originale."
@@ -371,7 +406,7 @@ INCOME_ONLY_PROMPT = (
 )
 EXPENSE_RECEIPT_REQUIRED = (
     "⚠️ Per registrare un’uscita serve una ricevuta allegata. "
-    "Non ho registrato nulla. Premi «Annulla operazione» nel menu e invia una foto o un PDF: "
+    "Non ho registrato nulla. Premi «Annulla operazione» in «☰ Altro» e invia una foto o un PDF: "
     "se non riesco a leggerlo, puoi compilare i dati a mano."
 )
 DIRECTION_PROMPT = "↔️ È un'entrata o un'uscita? (2 di 3)"
@@ -421,7 +456,7 @@ RETRY_EXHAUSTED = (
     "L'amministratore la controllerà: non devi fare altro."
 )
 ADMIN_RETRY_EXHAUSTED = (
-    "⚠️ Una spesa non è stata salvata dopo vari tentativi. Controlla «Operazioni in attesa» nel menu."
+    "⚠️ Una spesa non è stata salvata dopo vari tentativi. Controlla «Operazioni in attesa» in «☰ Altro»."
 )
 ADMIN_TRIAL_UNCONFIRMED = "⚠️ La modalità prova non è stata rispettata. Controlla il portale prima di riprovare."
 HEALTH_OK = "✅ Il portale risponde correttamente. Non ho inserito nulla."
@@ -451,11 +486,11 @@ CLEAN_CANCELLED = "Ok, non ho toccato niente."
 CANCELLED = "Ok, ho annullato. Quando vuoi, mandami un altro scontrino."
 NOTHING_TO_CANCEL = "Non c'è niente da annullare."
 RECEIPT_ALREADY_ACTIVE = (
-    "Stiamo già lavorando su uno scontrino: completalo oppure premi «Annulla operazione» nel menu."
+    "Stiamo già lavorando su uno scontrino: completalo oppure premi «Annulla»."
 )
-MANUAL_RECEIPT_ACTIVE = "Prima finiamo lo scontrino in corso, oppure premi «Annulla operazione» nel menu."
+MANUAL_RECEIPT_ACTIVE = "Prima finiamo lo scontrino in corso, oppure premi «Annulla operazione» in «☰ Altro»."
 MANUAL_PREVIOUS_CANCELLED = "Avevi un inserimento manuale rimasto aperto: l'ho chiuso."
-USE_BUTTONS = "Usa i pulsanti qui sopra, oppure premi «Annulla operazione» nel menu."
+USE_BUTTONS = "Usa i pulsanti qui sopra, oppure premi «Annulla»."
 ANALYZER_UNAVAILABLE = (
     "Al momento non riesco a leggere gli scontrini. Riprova più tardi."
 )
@@ -514,6 +549,15 @@ STALE_BUTTON = (
     "Questo pulsante non è più attivo. Se vuoi, mandami di nuovo lo scontrino."
 )
 BUSY = "⏳ Sto ancora lavorando, un attimo!"
+BUSY_MESSAGE = (
+    "⏳ Sto ancora lavorando all'operazione precedente: non ho considerato questo messaggio. "
+    "Riprova appena ho finito."
+)
+RETRY_PROGRESS = "⏳ Riprovo le operazioni in attesa. Può volerci qualche minuto."
+HEALTH_PROGRESS = "⏳ Verifico il collegamento al portale…"
+CLEAN_BUSY = (
+    "⏳ C'è un'operazione in corso: non ho cancellato niente. Riprova tra poco."
+)
 CHOOSE_DIRECTION = "Prima scegli entrata o uscita 🙂"
 ADMIN_ONLY = "Questo comando è riservato all'amministratore."
 PORTAL_UNAVAILABLE = (
@@ -532,7 +576,7 @@ ACCOUNTS_SUBJECT = "le casse"
 TYPES_SUBJECT = "le tipologie"
 ADMIN_ACCOUNTS_FAILED = "Non riesco a leggere le casse. Dettagli: {folder}"
 ADMIN_TYPES_FAILED = "Non riesco a leggere le tipologie. Dettagli: {folder}"
-ADMIN_UNVERIFIED = "⚠️ Registrazione non verificata. Controlla {folder} e «Operazioni in attesa» nel menu."
+ADMIN_UNVERIFIED = "⚠️ Registrazione non verificata. Controlla {folder} e «Operazioni in attesa» in «☰ Altro»."
 SUBMISSION_QUEUED = (
     "⚠️ Non sono sicuro che la spesa sia stata salvata. L'ho messa in attesa "
     "e riproverò io: non devi rifare nulla."

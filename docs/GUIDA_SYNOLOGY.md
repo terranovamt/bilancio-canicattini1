@@ -390,7 +390,7 @@ Se `docker compose` non è disponibile, fermati e comunica versione di DSM e Con
 9. Invia `/help`.
 10. Verifica che compaia l'elenco dei comandi.
 
-Con la versione aggiornata, `/start` mostra il menu fisso in basso e l'indicazione PROVA/REALE; dopo ogni aggiornamento che cambia il menu invia `/start` una volta. Scrivendo `/` nel campo del messaggio, Telegram propone i comandi. L'amministratore deve inviare `/start` dopo l'aggiornamento per registrare i suggerimenti dei comandi riservati nella propria chat. Se non compaiono subito, chiudi e riapri la chat.
+Con la versione aggiornata, `/start` mostra il menu in basso, di due righe, e l'indicazione PROVA quando è attiva. Gli altri comandi sono in **☰ Altro**. Scrivendo `/` nel campo del messaggio, Telegram propone i comandi. L'amministratore deve inviare `/start` dopo l'aggiornamento per registrare i suggerimenti dei comandi riservati nella propria chat. Se non compaiono subito, chiudi e riapri la chat.
 
 Un container acceso non basta: la risposta Telegram conferma anche che il bot riesce a collegarsi e che il tuo ID è autorizzato. Il controllo di salute del container `bot` verifica il database, non l'accesso a Telegram o ad AGESCI.
 
@@ -409,7 +409,7 @@ Se compare «❌ Non sono riuscito a salvare la spesa e non riproverò da solo»
 
 Puoi interrompere con **Annulla** fino alla richiesta del dettaglio.
 
-**Inserisci a mano** (in **⚙️ Amministrazione**, oppure `/manual`) permette sia entrate sia uscite senza ricevuta, con lo stesso modulo; `/testspesa` non è più disponibile. Sticker, audio, video e file diversi da foto o PDF vengono eliminati dalla chat. Una foto/PDF imposta invece Uscita automaticamente: se l'AI non la legge, il bot conserva il file temporaneo e ti chiede i dati a mano. Il file entra nell'archivio `scontrini` quando parte il salvataggio, dopo il dettaglio facoltativo; prima rimane in attesa. **Annulla** elimina la copia temporanea. Tutti i percorsi rispettano la modalità con cui sono iniziati.
+**Inserisci a mano** (in **☰ Altro → ⚙️ Amministrazione**, oppure `/manual`) permette sia entrate sia uscite senza ricevuta, con lo stesso modulo; `/testspesa` non è più disponibile. Sticker, audio, video e file diversi da foto o PDF vengono eliminati dalla chat. Una foto/PDF imposta invece Uscita automaticamente: se l'AI non la legge, il bot conserva il file temporaneo e ti chiede i dati a mano. Il file entra nell'archivio `scontrini` quando parte il salvataggio, dopo il dettaglio facoltativo; prima rimane in attesa. **Annulla** elimina la copia temporanea. Tutti i percorsi rispettano la modalità con cui sono iniziati.
 
 ### Tempi dei menu e aggiornamento delle opzioni
 

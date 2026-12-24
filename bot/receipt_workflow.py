@@ -7,10 +7,16 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
+from dataclasses import dataclass, field
+from enum import Enum
+from functools import partial
+import hashlib
+from types import SimpleNamespace
 from typing import Protocol, runtime_checkable
 import uuid
 
-from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, Update
+from telegram import Bot, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Message, Update
 from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import ContextTypes
 
@@ -109,6 +115,7 @@ _MANUAL_DEFAULT_DESCRIPTION = texts.MANUAL_DESCRIPTION
 _MANUAL_DEFAULT_AMOUNT = "0.10"
 _TOP_TYPES_COUNT = 6
 _ANALYSIS_PROGRESS_INTERVAL_SECONDS = 30
+_MAX_CONCURRENT_ANALYSES = 2
 _TELEGRAM_TRANSFER_RETRY_DELAYS = (1, 3)
 _NOTES_MAX_LENGTH = 500
 _FORM_KEYS = {"form_chat_id", "form_message_id"}
@@ -126,6 +133,9 @@ async def _retry_telegram_transfer[T](
     while True:
         try:
             return await operation()
+        except BadRequest:
+            # BadRequest subclasses NetworkError, but repeating the request cannot help.
+            raise
         except NetworkError as error:
             if attempt >= len(_TELEGRAM_TRANSFER_RETRY_DELAYS):
                 raise
@@ -138,6 +148,17 @@ async def _retry_telegram_transfer[T](
                 type(error).__name__,
             )
             await asyncio.sleep(_TELEGRAM_TRANSFER_RETRY_DELAYS[attempt - 1])
+
+
+async def answer_callback(query: CallbackQuery, text: str | None = None) -> None:
+    """Acknowledge a button; an expired acknowledgement must not stop its action."""
+    try:
+        if text is None:
+            await query.answer()
+        else:
+            await query.answer(text)
+    except TelegramError as error:
+        logger.info("Could not answer callback: %s", type(error).__name__)
 
 
 def parse_italian_date(value: str) -> date:
@@ -189,6 +210,47 @@ class ProgressReceiptAnalyzer(Protocol):
         """Analyze a receipt and report the current analysis phase."""
 
 
+class ReceiptOutcome(Enum):
+    HANDLED = "handled"
+    BUSY = "busy"
+    TRANSFER_FAILED = "transfer_failed"
+
+
+@dataclass
+class _ProgressTracker:
+    latest: AnalysisProgress | None = None
+
+    def update(self, progress: AnalysisProgress) -> None:
+        self.latest = progress
+
+
+@dataclass
+class PreparedReceipt:
+    """A queued receipt downloaded, and possibly analyzed, ahead of its turn."""
+
+    file_bytes: bytes
+    analysis: asyncio.Task[ReceiptData] | None = None
+    tracker: _ProgressTracker = field(default_factory=_ProgressTracker)
+
+    def ready_result(self) -> ReceiptData | None:
+        task = self.analysis
+        if task is None or not task.done() or task.cancelled() or task.exception() is not None:
+            return None
+        return task.result()
+
+    def running_analysis(self) -> asyncio.Task[ReceiptData] | None:
+        return self.analysis if self.analysis is not None and not self.analysis.done() else None
+
+    def discard(self) -> None:
+        if self.analysis is not None:
+            self.analysis.cancel()
+
+
+def _consume_task_exception(task: asyncio.Task[ReceiptData]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 class ReceiptWorkflow:
     def __init__(
         self,
@@ -207,6 +269,12 @@ class ReceiptWorkflow:
         self._archive = archive
         self._bilancio = bilancio_client
         self._busy_users: set[int] = set()
+        self._analysis_tasks: dict[int, asyncio.Task[ReceiptData]] = {}
+        self._analysis_slots = asyncio.Semaphore(_MAX_CONCURRENT_ANALYSES)
+
+    @property
+    def is_busy(self) -> bool:
+        return bool(self._busy_users)
 
     async def start_manual_expense(
         self,
@@ -271,231 +339,349 @@ class ReceiptWorkflow:
                 message, user.id, "awaiting_receipt_data", {"expense_id": expense_id},
                 payload, "merchant",
             )
-            return
-        await self._show_initial_confirmation(message, user.id, expense_id, payload)
+        else:
+            await self._show_initial_confirmation(message, user.id, expense_id, payload)
+        shown = await asyncio.to_thread(self._database.get_conversation_state, user.id)
+        first_message_id = shown[1].get("form_message_id") if shown is not None else None
+        if isinstance(first_message_id, int):
+            expense = await asyncio.to_thread(self._database.get_expense, expense_id)
+            if expense is not None:
+                await asyncio.to_thread(
+                    self._database.update_expense_payload, expense_id,
+                    {**expense.payload, "first_message_id": first_message_id},
+                )
+
+    async def _download_receipt(self, bot: Bot, file_id: str) -> bytes:
+        telegram_file = await _retry_telegram_transfer(
+            lambda: bot.get_file(file_id, connect_timeout=30, read_timeout=120),
+            stage="get_file",
+        )
+        return bytes(
+            await _retry_telegram_transfer(
+                lambda: telegram_file.download_as_bytearray(
+                    connect_timeout=30, read_timeout=120
+                ),
+                stage="download",
+            )
+        )
+
+    async def prepare_receipt(self, update: Update, bot: Bot) -> PreparedReceipt | None:
+        """Download and analyze a queued receipt while the user completes another one."""
+        message = update.message
+        if message is None:
+            return None
+        file_id, file_name, _ = self._message_file(message)
+        if file_id is None or file_name is None:
+            return None
+        try:
+            file_bytes = await self._download_receipt(bot, file_id)
+        except TelegramError as error:
+            logger.info("Could not prepare queued receipt: %s", type(error).__name__)
+            return None
+        prepared = PreparedReceipt(file_bytes)
+        known = await asyncio.to_thread(
+            self._database.contains_file_hash, hashlib.sha256(file_bytes).hexdigest()
+        )
+        if self._analyzer is not None and not known:
+            prepared.analysis = asyncio.create_task(
+                self._run_analysis(file_bytes, file_name, prepared.tracker)
+            )
+            prepared.analysis.add_done_callback(_consume_task_exception)
+        return prepared
 
     async def receive_receipt(
         self,
         update: Update,
         context: ContextTypes.DEFAULT_TYPE,
         *,
-        on_pending: Callable[[], Awaitable[None]] | None = None,
-    ) -> None:
+        lock: AbstractAsyncContextManager[object] | None = None,
+        prepared: PreparedReceipt | None = None,
+        remaining: int = 0,
+        transfer_failure_text: str | None = texts.RECEIPT_TRANSFER_FAILED,
+    ) -> ReceiptOutcome:
+        """Process one receipt, holding the user's lock only while changing state.
+
+        Transfers and analysis run without the lock, so the user can still cancel.
+        """
         message = update.message
         user = update.effective_user
         if message is None or user is None:
-            return
+            return ReceiptOutcome.HANDLED
+        guard: AbstractAsyncContextManager[object] = lock if lock is not None else nullcontext()
         if await asyncio.to_thread(
             self._database.get_conversation_state, user.id
         ) is not None:
-            await message.reply_text(
-                texts.RECEIPT_ALREADY_ACTIVE
-            )
-            return
+            if lock is None:
+                await message.reply_text(texts.RECEIPT_ALREADY_ACTIVE)
+            return ReceiptOutcome.BUSY
 
         file_id, file_name, file_size = self._message_file(message)
         if file_id is None or file_name is None:
             await message.reply_text(texts.SEND_RECEIPT)
-            return
+            return ReceiptOutcome.HANDLED
         if file_size is not None and file_size > MAX_PENDING_RECEIPT_BYTES:
             await message.reply_text(texts.FILE_TOO_LARGE)
-            return
+            return ReceiptOutcome.HANDLED
 
-        stage = "get_file"
+        ready = prepared.ready_result() if prepared is not None else None
+        progress_text = texts.RECEIPT_PROGRESS if ready is None else texts.RECEIPT_NEXT_READY
+        if remaining > 0:
+            progress_text += texts.RECEIPT_REMAINING.format(count=remaining)
+        progress_message: Message | None = None
         try:
-            telegram_file = await _retry_telegram_transfer(
-                lambda: context.bot.get_file(
-                    file_id, connect_timeout=30, read_timeout=120
-                ),
-                stage=stage,
-            )
-            stage = "download"
-            file_bytes = bytes(
-                await _retry_telegram_transfer(
-                    lambda: telegram_file.download_as_bytearray(
-                        connect_timeout=30, read_timeout=120
-                    ),
-                    stage=stage,
-                )
-            )
-            stage = "progress_message"
             progress_message = await message.reply_text(
-                texts.RECEIPT_PROGRESS,
-                reply_markup=self._navigation_keyboard(cancel=True),
-                connect_timeout=30,
-                read_timeout=30,
+                progress_text, connect_timeout=30, read_timeout=30
             )
-        except NetworkError as error:
+            file_bytes = (
+                prepared.file_bytes if prepared is not None
+                else await self._download_receipt(context.bot, file_id)
+            )
+        except TelegramError as error:
             logger.warning(
                 "Receipt Telegram transfer failed at %s: %s",
-                stage,
+                "progress_message" if progress_message is None else "file transfer",
                 type(error).__name__,
             )
-            try:
-                await message.reply_text(texts.RECEIPT_TRANSFER_FAILED)
-            except TelegramError as notification_error:
-                logger.warning(
-                    "Could not notify receipt transfer failure: %s",
-                    type(notification_error).__name__,
-                )
-            return
-
-        try:
-            pending = await asyncio.to_thread(
-                self._pending_store.save,
-                file_bytes,
-                file_name,
+            # Telegram refuses the file itself: a later attempt would fail in the same way.
+            permanent = progress_message is not None and isinstance(error, BadRequest)
+            await self._close_progress(
+                message, progress_message,
+                texts.RECEIPT_TRANSFER_FAILED if permanent else transfer_failure_text,
             )
+            return ReceiptOutcome.HANDLED if permanent else ReceiptOutcome.TRANSFER_FAILED
+
+        async with guard:
+            if await asyncio.to_thread(
+                self._database.get_conversation_state, user.id
+            ) is not None:
+                await self._close_progress(
+                    message, progress_message,
+                    texts.RECEIPT_ALREADY_ACTIVE if lock is None else None,
+                )
+                return ReceiptOutcome.BUSY
+            stored = await self._store_receipt(
+                message, progress_message, user.id, file_bytes, file_name
+            )
+            if stored is None:
+                return ReceiptOutcome.HANDLED
+            expense_id, base_payload = stored
+            task: asyncio.Task[ReceiptData] | None = None
+            if ready is None:
+                task = asyncio.create_task(
+                    self._analyze_receipt(
+                        file_bytes, file_name, progress_message, prepared=prepared
+                    )
+                )
+                self._analysis_tasks[user.id] = task
+                await self._edit_progress(progress_message, progress_text, cancel=True)
+
+        failure: Exception | None = None
+        receipt = ready
+        if task is not None:
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
+            finally:
+                if self._analysis_tasks.get(user.id) is task:
+                    del self._analysis_tasks[user.id]
+            if task.cancelled():
+                return ReceiptOutcome.HANDLED
+            try:
+                receipt = task.result()
+            except (
+                LocalVisionError, ReceiptParseError, ImagePreprocessingError, TimeoutError
+            ) as error:
+                failure = error
+
+        async with guard:
+            current = await asyncio.to_thread(self._database.get_conversation_state, user.id)
+            if (
+                current is None
+                or current[0] != "analyzing"
+                or current[1].get("expense_id") != expense_id
+            ):
+                # Cancelled while the analysis was finishing.
+                return ReceiptOutcome.HANDLED
+            if receipt is None:
+                await self._show_analysis_failure(
+                    message, context, user.id, expense_id, base_payload, failure
+                )
+                return ReceiptOutcome.HANDLED
+            data = {**base_payload, **receipt.model_dump(mode="json")}
+            await asyncio.to_thread(self._database.update_expense_payload, expense_id, data)
+            # Analysis values are proposals: only missing fields are asked as text, then
+            # all values are shown together for one confirmation or a targeted correction.
+            missing = [name for name in _INPUT_FIELDS if data.get(name) is None]
+            if missing:
+                await self._show_manual_form(
+                    message, user.id, "awaiting_receipt_data",
+                    {"expense_id": expense_id, "missing_fields": missing, "review": True},
+                    data, missing[0],
+                )
+            else:
+                await self._show_initial_confirmation(message, user.id, expense_id, data)
+        return ReceiptOutcome.HANDLED
+
+    async def _store_receipt(
+        self,
+        message: Message,
+        progress_message: Message,
+        user_id: int,
+        file_bytes: bytes,
+        file_name: str,
+    ) -> tuple[str, dict[str, object]] | None:
+        """Persist the file and its expense; explain the problem and return None otherwise."""
+        try:
+            pending = await asyncio.to_thread(self._pending_store.save, file_bytes, file_name)
         except (OSError, ValueError) as error:
             logger.warning("Could not store incoming receipt: %s", type(error).__name__)
-            await message.reply_text(
-                texts.FILE_UNREADABLE
-            )
-            return
-
-        dry_run = await self._current_test_mode()
+            await self._close_progress(message, progress_message, texts.FILE_UNREADABLE)
+            return None
+        payload: dict[str, object] = {
+            **ReceiptData(confidence=0).model_dump(mode="json"),
+            "pending_path": str(pending.path),
+            "source_name": file_name,
+            "dry_run": await self._current_test_mode(),
+        }
+        first_message_id = getattr(progress_message, "message_id", None)
+        if isinstance(first_message_id, int):
+            payload["first_message_id"] = first_message_id
         created = await asyncio.to_thread(
             self._database.create_expense,
             expense_id=pending.receipt_id,
-            telegram_user_id=user.id,
+            telegram_user_id=user_id,
             sha256=pending.sha256,
-            payload={
-                **ReceiptData(confidence=0).model_dump(mode="json"),
-                "pending_path": str(pending.path),
-                "source_name": file_name,
-                "dry_run": dry_run,
-            },
+            payload=payload,
         )
         if not created:
             await asyncio.to_thread(self._pending_store.delete, pending.path)
-            await message.reply_text(
-                texts.RECEIPT_DUPLICATE
-            )
-            return
+            await self._close_progress(message, progress_message, texts.RECEIPT_DUPLICATE)
+            return None
+        await self._save_state(user_id, "analyzing", {"expense_id": pending.receipt_id})
+        return pending.receipt_id, payload
 
-        await self._save_state(
-            user.id, "awaiting_receipt_data", {"expense_id": pending.receipt_id}
+    async def _show_analysis_failure(
+        self,
+        message: Message,
+        context: ContextTypes.DEFAULT_TYPE,
+        user_id: int,
+        expense_id: str,
+        payload: dict[str, object],
+        error: Exception | None,
+    ) -> None:
+        code = (
+            error.code if isinstance(error, LocalVisionError)
+            else VisionFailureCode.TIMEOUT if isinstance(error, TimeoutError)
+            else VisionFailureCode.PREPROCESSING
+            if isinstance(error, ImagePreprocessingError)
+            else VisionFailureCode.INVALID_RECEIPT
         )
-        if on_pending is not None:
-            await on_pending()
+        status = error.status_code if isinstance(error, LocalVisionError) else None
+        logger.warning("Receipt analysis failed: code=%s status=%s", code.value, status)
+        await self._save_state(user_id, "awaiting_receipt_data", {"expense_id": expense_id})
+        reply = texts.ANALYSIS_FAILED.format(prompt="")
+        diagnostic = texts.ai_admin_diagnostic(
+            code.value, status, self._settings.ai_timeout_seconds
+        )
+        if user_id == self._settings.admin_user_id:
+            reply = texts.AI_FAILURE_WITH_DIAGNOSTIC.format(
+                message=reply.rstrip(), diagnostic=diagnostic, prompt="",
+            )
+        await message.reply_text(reply, reply_markup=self._navigation_keyboard(cancel=True))
+        await self._show_manual_form(
+            message, user_id, "awaiting_receipt_data",
+            {"expense_id": expense_id}, payload, "merchant",
+        )
+        if user_id != self._settings.admin_user_id:
+            await self._notify_admin(context, diagnostic)
+
+    async def _edit_progress(
+        self, progress_message: Message, text: str, *, cancel: bool = False
+    ) -> bool:
         try:
-            if self._analyzer is None:
-                raise LocalVisionError(
-                    "Receipt analyzer is not configured",
-                    code=VisionFailureCode.NOT_CONFIGURED,
-                )
-            # Gemini owns its total budget so it can recover a validated partial result.
-            timeout = None if isinstance(self._analyzer, GeminiReceiptAnalyzer) else self._settings.ai_timeout_seconds
-            async with asyncio.timeout(timeout):
-                receipt = await self._analyze_receipt(file_bytes, file_name, progress_message)
-        except (LocalVisionError, ReceiptParseError, ImagePreprocessingError, TimeoutError) as error:
-            code = (
-                error.code if isinstance(error, LocalVisionError)
-                else VisionFailureCode.TIMEOUT if isinstance(error, TimeoutError)
-                else VisionFailureCode.PREPROCESSING
-                if isinstance(error, ImagePreprocessingError)
-                else VisionFailureCode.INVALID_RECEIPT
+            await progress_message.edit_text(
+                text, reply_markup=self._navigation_keyboard(cancel=cancel),
+                connect_timeout=10, read_timeout=10,
             )
-            status = error.status_code if isinstance(error, LocalVisionError) else None
-            logger.warning(
-                "Receipt analysis failed: code=%s status=%s", code.value, status
-            )
-            data = {
-                **ReceiptData(confidence=0).model_dump(mode="json"),
-                "pending_path": str(pending.path),
-                "source_name": file_name,
-                "dry_run": dry_run,
-            }
-            await asyncio.to_thread(
-                self._database.update_expense_payload, pending.receipt_id, data
-            )
-            await self._save_state(
-                user.id, "awaiting_receipt_data", {"expense_id": pending.receipt_id}
-            )
-            reply = texts.ANALYSIS_FAILED.format(prompt="")
-            diagnostic = texts.ai_admin_diagnostic(
-                code.value, status, self._settings.ai_timeout_seconds
-            )
-            if user.id == self._settings.admin_user_id:
-                reply = texts.AI_FAILURE_WITH_DIAGNOSTIC.format(
-                    message=texts.ANALYSIS_FAILED.format(prompt="").rstrip(),
-                    diagnostic=diagnostic,
-                    prompt="",
-                )
-            await message.reply_text(reply, reply_markup=self._navigation_keyboard(cancel=True))
-            await self._show_manual_form(
-                message, user.id, "awaiting_receipt_data",
-                {"expense_id": pending.receipt_id}, data, "merchant",
-            )
-            if user.id != self._settings.admin_user_id:
-                await self._notify_admin(context, diagnostic)
-            return
+        except TelegramError as error:
+            logger.warning("Could not update analysis progress: %s", type(error).__name__)
+            return False
+        return True
 
-        data = {
-            **receipt.model_dump(mode="json"),
-            "pending_path": str(pending.path),
-            "source_name": file_name,
-            "dry_run": dry_run,
-        }
-        await asyncio.to_thread(
-            self._database.update_expense_payload,
-            pending.receipt_id,
-            data,
-        )
-        # Analysis values are proposals: only missing fields are asked as text, then
-        # all values are shown together for one confirmation or a targeted correction.
-        missing = [name for name in _INPUT_FIELDS if data.get(name) is None]
-        if missing:
-            await self._show_manual_form(
-                message, user.id, "awaiting_receipt_data",
-                {"expense_id": pending.receipt_id, "missing_fields": missing, "review": True},
-                data, missing[0],
+    async def _close_progress(
+        self, message: Message, progress_message: Message | None, text: str | None
+    ) -> None:
+        """Turn the progress message into its outcome, or remove it when there is none."""
+        try:
+            if text is None:
+                if progress_message is not None:
+                    await progress_message.delete()
+                return
+            if progress_message is not None and await self._edit_progress(progress_message, text):
+                return
+            await message.reply_text(text)
+        except TelegramError as error:
+            logger.warning(
+                "Could not notify receipt transfer failure: %s", type(error).__name__
             )
-            return
-        await self._show_initial_confirmation(message, user.id, pending.receipt_id, data)
+
+    async def _run_analysis(
+        self, file_bytes: bytes, file_name: str, tracker: _ProgressTracker
+    ) -> ReceiptData:
+        analyzer = self._analyzer
+        if analyzer is None:
+            raise LocalVisionError(
+                "Receipt analyzer is not configured", code=VisionFailureCode.NOT_CONFIGURED
+            )
+        # Gemini owns its total budget so it can recover a validated partial result.
+        timeout = (
+            None if isinstance(analyzer, GeminiReceiptAnalyzer)
+            else self._settings.ai_timeout_seconds
+        )
+        async with self._analysis_slots, asyncio.timeout(timeout):
+            if isinstance(analyzer, ProgressReceiptAnalyzer):
+                return await analyzer.analyze_with_progress(
+                    file_bytes, file_name, on_progress=tracker.update
+                )
+            return await analyzer.analyze(file_bytes, file_name)
 
     async def _analyze_receipt(
-        self, file_bytes: bytes, file_name: str, progress_message: Message
+        self,
+        file_bytes: bytes,
+        file_name: str,
+        progress_message: Message,
+        *,
+        prepared: PreparedReceipt | None = None,
     ) -> ReceiptData:
-        if self._analyzer is None:
-            raise RuntimeError("Receipt analyzer is not configured")
         started = asyncio.get_running_loop().time()
-        latest: AnalysisProgress | None = None
-        updated = False
-
-        def on_progress(progress: AnalysisProgress) -> None:
-            nonlocal latest
-            latest = progress
-
-        async def edit_progress(text: str) -> None:
-            try:
-                await progress_message.edit_text(text, connect_timeout=10, read_timeout=10)
-            except TelegramError as error:
-                logger.warning("Could not update analysis progress: %s", type(error).__name__)
+        running = prepared.running_analysis() if prepared is not None else None
+        tracker = prepared.tracker if prepared is not None and running is not None else _ProgressTracker()
 
         async def monitor() -> None:
-            nonlocal updated
             while True:
                 await asyncio.sleep(_ANALYSIS_PROGRESS_INTERVAL_SECONDS)
                 elapsed = int(asyncio.get_running_loop().time() - started)
-                updated = True
-                await edit_progress(_analysis_progress_text(latest, elapsed))
+                await self._edit_progress(
+                    progress_message, _analysis_progress_text(tracker.latest, elapsed), cancel=True
+                )
 
         monitor_task = asyncio.create_task(monitor())
         try:
-            if isinstance(self._analyzer, ProgressReceiptAnalyzer):
-                return await self._analyzer.analyze_with_progress(
-                    file_bytes, file_name, on_progress=on_progress
-                )
-            return await self._analyzer.analyze(file_bytes, file_name)
+            if running is not None:
+                return await running
+            # The advance reading may have finished since its result was last checked.
+            ready = prepared.ready_result() if prepared is not None else None
+            if ready is not None:
+                return ready
+            return await self._run_analysis(file_bytes, file_name, tracker)
         finally:
             monitor_task.cancel()
-            try:
-                await monitor_task
-            except asyncio.CancelledError:
-                pass
-            if updated:
-                await edit_progress(texts.ANALYSIS_FINISHED)
+            await asyncio.wait({monitor_task})
+            current = asyncio.current_task()
+            if current is None or not current.cancelling():
+                await self._edit_progress(progress_message, texts.ANALYSIS_FINISHED)
 
     async def handle_text(
         self,
@@ -550,6 +736,8 @@ class ReceiptWorkflow:
             await self._handle_note_text(message, user.id, state_data, expense.payload)
         elif state == "submitting":
             await message.reply_text(_BUSY_TEXT)
+        elif state == "analyzing":
+            await message.reply_text(texts.ANALYSIS_STILL_RUNNING)
         else:
             await message.reply_text(texts.USE_BUTTONS)
 
@@ -673,25 +861,29 @@ class ReceiptWorkflow:
             return
         action, _, value = query.data.partition(":")
         if action != "receipt":
-            await query.answer()
+            await answer_callback(query)
             return
         if value == "noop":
-            await query.answer()
+            await answer_callback(query)
             return
         if user.id in self._busy_users:
-            await query.answer(_BUSY_TEXT)
+            await answer_callback(query, _BUSY_TEXT)
             return
         saved_state = await asyncio.to_thread(
             self._database.get_conversation_state, user.id
         )
         if saved_state is None:
-            await query.answer(texts.STALE_BUTTON)
+            await answer_callback(query, texts.STALE_BUTTON)
             return
         state, state_data = saved_state
         command = value.split(":", 1)[0]
         allowed_states = _CALLBACK_STATES.get(command)
         if command != "cancel" and (allowed_states is None or state not in allowed_states):
-            await query.answer(_STALE_CHOICE_TEXT)
+            await answer_callback(query, _STALE_CHOICE_TEXT)
+            return
+        if command == "cancel" and await self._is_older_message(query, state_data):
+            # The button belongs to a finished receipt, not to the one now in progress.
+            await answer_callback(query, _STALE_CHOICE_TEXT)
             return
         reference_key = (
             "summary_message_id" if command in _SUMMARY_REFERENCE_COMMANDS
@@ -700,9 +892,9 @@ class ReceiptWorkflow:
         )
         expected = state_data.get(reference_key) if reference_key else None
         if isinstance(expected, int) and getattr(query.message, "message_id", None) != expected:
-            await query.answer(_STALE_CHOICE_TEXT)
+            await answer_callback(query, _STALE_CHOICE_TEXT)
             return
-        await query.answer()
+        await answer_callback(query)
         self._busy_users.add(user.id)
         try:
             await self._dispatch_callback(
@@ -714,8 +906,52 @@ class ReceiptWorkflow:
                 state_data,
                 value,
             )
+        except Exception:
+            # An unexpected error must not leave the user stuck in "submitting".
+            await self.recover_submission(user.id, context.bot)
+            raise
         finally:
             self._busy_users.discard(user.id)
+
+    async def _is_older_message(
+        self, query: CallbackQuery, state_data: dict[str, object]
+    ) -> bool:
+        pressed = getattr(query.message, "message_id", None)
+        expense_id = state_data.get("expense_id")
+        if not isinstance(pressed, int) or not isinstance(expense_id, str):
+            return False
+        expense = await asyncio.to_thread(self._database.get_expense, expense_id)
+        first = expense.payload.get("first_message_id") if expense is not None else None
+        return isinstance(first, int) and pressed < first
+
+    async def recover_submission(self, user_id: int, bot: Bot) -> bool:
+        """Offer the final summary again after an interrupted save, without saving anything."""
+        saved = await asyncio.to_thread(self._database.get_conversation_state, user_id)
+        if saved is None or saved[0] != "submitting":
+            return False
+        state_data = saved[1]
+        expense_id = state_data.get("expense_id")
+        expense = (
+            await asyncio.to_thread(self._database.get_expense, expense_id)
+            if isinstance(expense_id, str) else None
+        )
+        if (
+            expense is None
+            or expense.status not in {"received", "confirmed"}
+            or not self._has_complete_selection(state_data)
+        ):
+            await self._clear_state(user_id)
+            return False
+        target = SimpleNamespace(
+            reply_text=partial(bot.send_message, user_id),
+            reply_photo=partial(bot.send_photo, user_id),
+            reply_document=partial(bot.send_document, user_id),
+        )
+        logger.warning("Interrupted submission returned to the user for confirmation")
+        # The portal may already hold these values: changing them now would hide the match.
+        state_data["interrupted"] = True
+        await self._show_final_summary(user_id, expense.payload, state_data, target)
+        return True
 
     async def _dispatch_callback(
         self,
@@ -1176,7 +1412,9 @@ class ReceiptWorkflow:
             await self._edit_panel(target, user_id, "awaiting_confirmation", data, text, keyboard)
             return
         await self._save_state(user_id, "awaiting_confirmation", data)
-        sent = await target.reply_text(text, reply_markup=keyboard)
+        sent = await _retry_telegram_transfer(
+            lambda: target.reply_text(text, reply_markup=keyboard), stage="confirmation"
+        )
         await self._save_state(
             user_id,
             "awaiting_confirmation",
@@ -2012,14 +2250,14 @@ class ReceiptWorkflow:
         )
 
     @staticmethod
-    def _final_summary_keyboard() -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton(texts.FINAL_ACCEPT_BUTTON, callback_data="receipt:save")],
-                [InlineKeyboardButton(texts.FINAL_MODIFY_BUTTON, callback_data="receipt:modify")],
-                [InlineKeyboardButton(texts.CANCEL_BUTTON, callback_data="receipt:cancel")],
-            ]
-        )
+    def _final_summary_keyboard(*, editable: bool = True) -> InlineKeyboardMarkup:
+        rows = [[InlineKeyboardButton(texts.FINAL_ACCEPT_BUTTON, callback_data="receipt:save")]]
+        if editable:
+            rows.append(
+                [InlineKeyboardButton(texts.FINAL_MODIFY_BUTTON, callback_data="receipt:modify")]
+            )
+        rows.append([InlineKeyboardButton(texts.CANCEL_BUTTON, callback_data="receipt:cancel")])
+        return InlineKeyboardMarkup(rows)
 
     async def _show_final_summary(
         self,
@@ -2038,8 +2276,11 @@ class ReceiptWorkflow:
         data["portal_notes"] = notes if isinstance(notes, str) and notes.strip() else None
         expense_id = str(data["expense_id"])
         await self._show_receipt_preview(target, user_id, expense_id, payload, stage="final")
+        interrupted = data.get("interrupted") is True
         text = prefix + self._final_summary_text(user_id, payload, data)
-        keyboard = self._final_summary_keyboard()
+        if interrupted:
+            text = texts.SUBMISSION_INTERRUPTED + text.removesuffix(texts.FINAL_SUMMARY_HINT).rstrip()
+        keyboard = self._final_summary_keyboard(editable=not interrupted)
         await self._save_state(user_id, "awaiting_final_confirmation", data)
         shown: object | None = None
         if isinstance(target, Message) or hasattr(target, "reply_text"):
@@ -2194,6 +2435,9 @@ class ReceiptWorkflow:
         expense_id: str,
         payload: dict[str, object],
     ) -> None:
+        analysis = self._analysis_tasks.pop(user_id, None)
+        if analysis is not None:
+            analysis.cancel()
         pending_path = payload.get("pending_path")
         if isinstance(pending_path, str):
             await asyncio.to_thread(self._pending_store.delete, pending_path)

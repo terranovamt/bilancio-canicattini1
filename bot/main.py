@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from dotenv import load_dotenv
+from telegram import Update
 
 from bot.application import create_application
 from config import Settings
@@ -59,7 +60,8 @@ def main() -> None:
         analyzer=analyzer,
         bilancio_client=bilancio_client,
     )
-    application.run_polling(allowed_updates=None, bootstrap_retries=-1)
+    # Edited messages are not requested: changing an old text must not repeat its command.
+    application.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY], bootstrap_retries=-1)
 
 
 if __name__ == "__main__":

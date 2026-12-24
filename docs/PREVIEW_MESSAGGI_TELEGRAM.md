@@ -16,15 +16,30 @@ Per provare questi messaggi attiva prima **Modalità PROVA** da Amministrazione 
 📷 Mandami una foto o un PDF dello scontrino, oppure scegli cosa fare con i pulsanti qui sotto.
 ```
 
-Menu fisso in basso, al posto della tastiera del telefono:
+Menu in basso, di due righe:
 
 ```text
 [📷 Nuovo scontrino] [💰 Nuova entrata]
-[📊 Riepilogo] [📋 Ultime operazioni]
-[⏳ Operazioni in attesa] [❓ Aiuto]
+[📊 Riepilogo] [☰ Altro]
 ```
 
-Il menu resta visibile durante tutta la conversazione; il campo del messaggio mostra `Scegli dal menu o invia una foto`. Un pulsante premuto compare in chat come messaggio dell'utente e la risposta arriva in un nuovo messaggio. I comandi scritti restano disponibili come alternativa. Dopo un aggiornamento serve un `/start` per ricevere il menu nuovo.
+**☰ Altro** apre un messaggio con i pulsanti al suo interno:
+
+```text
+☰ Altro
+
+Scegli cosa vuoi vedere.
+
+[📋 Ultime operazioni]
+[⏳ Operazioni in attesa]
+[❓ Aiuto] [⌨️ Nascondi tastiera]
+```
+
+Con un inserimento in corso si aggiunge `[✖️ Annulla operazione]`. Il menu in basso si può chiudere e riaprire con l'icona accanto al campo del messaggio. Chi aveva il vecchio menu grande riceve una volta sola:
+
+```text
+✨ Ho rimpicciolito il menu in basso: ora occupa due righe. Tutto il resto è in «☰ Altro».
+```
 
 ### 2 · Avvio — amministratore
 
@@ -35,26 +50,15 @@ La modalità è indicata per tutti. Se l'amministratore ha attivato la prova, l'
 
 ```
 
-```text
-[📷 Nuovo scontrino] [💰 Nuova entrata]
-[📊 Riepilogo] [📋 Ultime operazioni]
-[⏳ Operazioni in attesa] [❓ Aiuto]
-[⚙️ Amministrazione] [📊 Stato API]
-[⌨️ Nascondi tastiera]
-```
-
-**⚙️ Amministrazione** sostituisce la tastiera persistente in basso con gli strumenti amministratore:
-
-I pulsanti sono a coppie, con **⌨️ Nascondi tastiera** nell'ultima riga. **✖️ Annulla operazione** appare durante un inserimento attivo, da sola sopra quella riga. Sparisce alla conclusione o all'annullamento. Il menu rilegge lo stato anche con `/start` e dopo un riavvio; le operazioni già in coda non fanno comparire questo pulsante. Durante la lettura di uno scontrino puoi annullare dal messaggio di avanzamento; i pulsanti «Annulla» nei riepiloghi e `/annulla` restano disponibili. Nascondere la tastiera non annulla né modifica l'inserimento; `/start` la mostra di nuovo.
-
-La schermata Amministrazione contiene:
+Il menu in basso è uguale per tutti. In **☰ Altro** l'amministratore ha in più `[⚙️ Amministrazione]`, che apre nello stesso messaggio:
 
 ```text
 [✍️ Inserisci a mano] [📊 Stato API]
-[🔖 Versione e aggiornamenti] [🧪 Attiva modalità prova]
-[🔌 Verifica collegamento] [🔄 Aggiorna casse e tipologie]
-[🧹 Pulisci cronologia] [🏠 Menu principale]
-[⌨️ Nascondi tastiera]
+[🧪 Attiva modalità prova]
+[🔖 Versione e aggiornamenti]
+[🔌 Verifica collegamento]
+[🔄 Aggiorna casse e tipologie]
+[🧹 Pulisci cronologia] [⬅️ Indietro]
 ```
 
 Versione attiva e disponibile vengono mostrate nella schermata **Versione e aggiornamenti**, con **Installa aggiornamento** e **Indietro**. Il pulsante di installazione apre la conferma, non installa subito. La pulizia mantiene la propria conferma.
@@ -84,22 +88,23 @@ In prova **Attiva modalità prova** diventa **✅ Torna ai salvataggi reali**. L
 Alla fine ti mostro il riepilogo: «Accetta» registra, «Modifica» ti permette di cambiare un dato, la cassa, la tipologia o la nota. Non salvo nulla prima di «Accetta». Solo in modalità PROVA non salvo nel portale.
 
 📊 Riepilogo: consulta i saldi delle casse.
-📋 Ultime operazioni: controlla le tue registrazioni.
-⏳ Operazioni in attesa: consulta gli elementi da riprovare o verificare.
+☰ Altro: trovi 📋 Ultime operazioni, ⏳ Operazioni in attesa e ❓ Aiuto.
 
-Aprire il menu non annulla un inserimento in corso. Per interromperlo premi «Annulla operazione». Per nascondere i pulsanti premi «Nascondi tastiera»; invia `/start` per mostrarli di nuovo.
+Aprire il menu non annulla un inserimento in corso. Per interromperlo premi «Annulla» nel suo messaggio oppure «☰ Altro» → «Annulla operazione».
+
+Puoi inviare più scontrini di seguito, anche mentre ne controlli uno: li tengo in coda e li leggo uno alla volta.
 ```
 
 Per l'amministratore si aggiunge:
 
 ```text
-In ⚙️ Amministrazione trovi:
+In «☰ Altro» → ⚙️ Amministrazione trovi:
 ✍️ Inserisci a mano: registra un’entrata o un’uscita senza foto.
 Alla fine controlli il riepilogo e registri solo con «Accetta».
 🧪 Lì puoi anche attivare o disattivare la modalità prova.
 ```
 
-Il ritorno **Menu principale** è nella tastiera amministratore, non nei messaggi dell'inserimento. Gli strumenti amministratore mantengono **Indietro**. Usare il menu non cancella un inserimento. I passaggi testuali conservano le risposte; non c'è un modulo, calendario o tastierino. Le schermate informative sono accessibili durante le attese dell'AI o del portale; salvataggi e altre azioni che cambiano dati restano sequenziali.
+Gli strumenti amministratore mantengono **Indietro**. Usare il menu non cancella un inserimento. I passaggi testuali conservano le risposte; non c'è un modulo, calendario o tastierino. Le schermate informative sono accessibili durante le attese dell'AI o del portale; salvataggi e altre azioni che cambiano dati restano sequenziali.
 
 ## B. Inserimento da scontrino
 
@@ -150,6 +155,40 @@ Alla fine dell'attesa il messaggio viene sostituito da:
 ```
 
 I frammenti non vengono mostrati né usati per registrare operazioni. Il limite predefinito è 10 minuti; eventuali valori espliciti già configurati restano validi. Dopo un timeout o una risposta interrotta compare il recupero manuale.
+
+Più scontrini di seguito: il bot risponde una volta per l'album, oppure per ogni foto inviata mentre un'altra è in lavorazione.
+
+```text
+📥 Album ricevuto. Leggo le foto una alla volta: ogni foto è uno scontrino diverso.
+```
+
+```text
+📥 Ricevuto e messo in coda: lo leggo appena finiamo quello in corso.
+Scontrini in attesa: 2.
+```
+
+Finito il primo, il successivo è di solito già letto:
+
+```text
+📷 Passiamo al prossimo scontrino: l'ho già letto.
+📥 Dopo questo ne restano 1.
+```
+
+Se Telegram non consegna il file:
+
+```text
+⚠️ Telegram non mi ha ancora consegnato il file. L'ho tenuto in coda e riprovo io: non serve inviarlo di nuovo.
+```
+
+```text
+❌ Non sono riuscito a elaborare uno scontrino dopo più tentativi e l'ho tolto dalla coda. Non ho registrato nulla: invialo di nuovo.
+```
+
+Se il bot si riavvia durante un salvataggio, prima del riepilogo finale compare:
+
+```text
+⚠️ Il salvataggio si è interrotto e non so se è andato a buon fine. Controlla i dati e premi di nuovo «Accetta»: prima di salvare cerco nel portale un'operazione uguale, per non inserirla due volte. Se un dato è sbagliato, correggilo poi nel portale.
+```
 
 ### 5 · Controllo dei dati letti, tutti insieme
 
@@ -420,7 +459,7 @@ I campi vuoti non compaiono. La riga 👥 manca anche quando il portale non offr
 
 ### 13 · Inserimento manuale: «Nuova entrata» / Amministrazione → «Inserisci a mano»
 
-**💰 Nuova entrata** è nel menu principale per tutti gli utenti autorizzati; **✍️ Inserisci a mano** (entrata o uscita) è nella tastiera ⚙️ Amministrazione, solo per l'amministratore. Restano `/entrata` e `/manual`. Ogni richiesta è un messaggio separato: descrizione, data italiana, importo. Le risposte non vengono eliminate.
+**💰 Nuova entrata** è nel menu principale per tutti gli utenti autorizzati; **✍️ Inserisci a mano** (entrata o uscita) è in ☰ Altro → ⚙️ Amministrazione, solo per l'amministratore. Restano `/entrata` e `/manual`. Ogni richiesta è un messaggio separato: descrizione, data italiana, importo. Le risposte non vengono eliminate.
 
 ```text
 ✏️ Scrivi la descrizione dell’operazione.
@@ -568,6 +607,14 @@ Premi «Riprova operazioni» per riprovare quelle in attesa.
 Tutto a posto: non ci sono spese in attesa ✅
 ```
 
+Se ci sono scontrini inviati ma non ancora letti:
+
+```text
+📥 Scontrini ancora da leggere: 2.
+
+[🗑️ Togli gli scontrini in coda]
+```
+
 ### 19 · `/riprova` e notifiche
 
 ```text
@@ -597,7 +644,7 @@ Non c'è niente da riprovare.
 Solo all'amministratore:
 
 ```text
-⚠️ Una spesa non è stata salvata dopo vari tentativi. Controlla «Operazioni in attesa» nel menu.
+⚠️ Una spesa non è stata salvata dopo vari tentativi. Controlla «Operazioni in attesa» in «☰ Altro».
 ```
 
 ## E. Comandi amministratore
@@ -743,11 +790,11 @@ Non c'è niente da annullare.
 ```
 
 ```text
-Stiamo già lavorando su uno scontrino: completalo oppure premi «Annulla operazione» nel menu.
+Stiamo già lavorando su uno scontrino: completalo oppure premi «Annulla».
 ```
 
 ```text
-Prima finiamo lo scontrino in corso, oppure premi «Annulla operazione» nel menu.
+Prima finiamo lo scontrino in corso, oppure premi «Annulla operazione» in «☰ Altro».
 ```
 
 ```text
@@ -755,7 +802,7 @@ Avevi una prova rimasta aperta: l'ho chiusa.
 ```
 
 ```text
-Usa i pulsanti qui sopra, oppure premi «Annulla operazione» nel menu.
+Usa i pulsanti qui sopra, oppure premi «Annulla».
 ```
 
 ### 24 · File e analisi
@@ -800,7 +847,7 @@ Se il mittente è un altro utente autorizzato, non vede questa parte: il bot la 
 Per un'uscita senza ricevuta fuori dall'inserimento manuale dell'amministratore, anche da un vecchio pulsante o dalla coda:
 
 ```text
-⚠️ Per registrare un’uscita serve una ricevuta allegata. Non ho registrato nulla. Premi «Annulla operazione» nel menu e invia una foto o un PDF: se non riesco a leggerlo, puoi compilare i dati a mano.
+⚠️ Per registrare un’uscita serve una ricevuta allegata. Non ho registrato nulla. Premi «Annulla operazione» in «☰ Altro» e invia una foto o un PDF: se non riesco a leggerlo, puoi compilare i dati a mano.
 ```
 
 ### 25 · Pulsanti non più validi e formato manuale
@@ -811,6 +858,12 @@ Questo pulsante non è più attivo. Se vuoi, mandami di nuovo lo scontrino.
 
 ```text
 ⏳ Sto ancora lavorando, un attimo!
+```
+
+Se invece hai scritto un messaggio durante un salvataggio:
+
+```text
+⏳ Sto ancora lavorando all'operazione precedente: non ho considerato questo messaggio. Riprova appena ho finito.
 ```
 
 ```text
@@ -866,7 +919,7 @@ Non riesco a leggere le casse. Dettagli: <cartella> (<file>)
 Solo all'amministratore:
 
 ```text
-⚠️ Registrazione non verificata. Controlla <cartella> e «Operazioni in attesa» nel menu.
+⚠️ Registrazione non verificata. Controlla <cartella> e «Operazioni in attesa» in «☰ Altro».
 ```
 
 ### 29 · Errore inserimento manuale

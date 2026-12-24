@@ -316,7 +316,7 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         async def stalled_analysis(file_bytes: bytes, file_name: str) -> ReceiptData:
             state = self.database.get_conversation_state(12345)
             self.assertIsNotNone(state)
-            self.assertEqual(state[0], "awaiting_receipt_data")
+            self.assertEqual(state[0], "analyzing")
             stored = self.database.get_expense(state[1]["expense_id"])
             self.assertTrue(Path(stored.payload["pending_path"]).is_file())
             self.assertIsNone(stored.payload["date"])
@@ -381,9 +381,12 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
                     self.assertIn(stage, logs.output[0])
                     self.assertNotIn("private detail", "\n".join(logs.output))
+                    outcome = (
+                        message.reply_text if stage == "progress_message"
+                        else message.reply_text.return_value.edit_text
+                    )
                     self.assertEqual(
-                        message.reply_text.await_args.args[0],
-                        texts.RECEIPT_TRANSFER_FAILED,
+                        outcome.await_args.args[0], texts.RECEIPT_TRANSFER_FAILED
                     )
                     self.assertFalse(hasattr(self.analyzer, "received_bytes"))
                     self.assertIsNone(self.database.get_conversation_state(12345))
@@ -392,7 +395,8 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         message, update, context = self.make_photo_update(b"receipt")
         await self.workflow.receive_receipt(update, context)
         self.assertIsNotNone(self.database.get_conversation_state(12345))
-        progress_markup = message.reply_text.await_args_list[0].kwargs["reply_markup"]
+        progress_edits = message.reply_text.return_value.edit_text.await_args_list
+        progress_markup = progress_edits[0].kwargs["reply_markup"]
         self.assertEqual(
             progress_markup.inline_keyboard[0][0].callback_data,
             "receipt:cancel",
@@ -428,16 +432,20 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_logs_failure_to_notify_transfer_error_without_private_details(self) -> None:
         message, update, context = self.make_photo_update(b"receipt")
         context.bot.get_file.side_effect = TimedOut("private detail")
-        message.reply_text.side_effect = TimedOut("private notification")
+        progress = SimpleNamespace(
+            edit_text=AsyncMock(side_effect=BadRequest("private progress"))
+        )
+        message.reply_text.side_effect = [progress, TimedOut("private notification")]
 
         with self.assertLogs("bot.receipt_workflow", level="WARNING") as logs:
             await self.workflow.receive_receipt(update, context)
 
-        self.assertEqual(len(logs.output), 4)
+        self.assertEqual(len(logs.output), 5)
         self.assertIn("Retrying Telegram receipt transfer", logs.output[0])
         self.assertIn("Retrying Telegram receipt transfer", logs.output[1])
         self.assertIn("Receipt Telegram transfer failed", logs.output[2])
-        self.assertIn("Could not notify receipt transfer failure", logs.output[3])
+        self.assertIn("Could not update analysis progress", logs.output[3])
+        self.assertIn("Could not notify receipt transfer failure", logs.output[4])
         self.assertNotIn("private", "\n".join(logs.output))
         self.assertFalse(hasattr(self.analyzer, "received_bytes"))
 
@@ -453,7 +461,7 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn(
             "già ricevuto",
-            second_message.reply_text.await_args.args[0],
+            second_message.reply_text.return_value.edit_text.await_args.args[0],
         )
 
     async def test_portal_choices_are_loaded_dynamically(self) -> None:

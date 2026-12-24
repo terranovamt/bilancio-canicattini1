@@ -286,6 +286,13 @@ class PlaywrightBilancioClient:
     ) -> Sequence[PortalOption]:
         selected_date = transaction_date or date.today()
         cache_key = (scout_year_label(selected_date), *key)
+        # Cached menus must not wait for another option being read from the portal.
+        cached = self._options_cache.get(cache_key)
+        if (
+            cached is not None
+            and asyncio.get_running_loop().time() - cached[0] < _OPTIONS_CACHE_SECONDS
+        ):
+            return cached[1]
         async with self._options_lock:
             now = asyncio.get_running_loop().time()
             cached = self._options_cache.get(cache_key)

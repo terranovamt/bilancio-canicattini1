@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import Awaitable, Sequence
+from contextvars import ContextVar
 from datetime import date, datetime, time as day_time, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -16,6 +17,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     MenuButtonCommands,
+    Message,
     MessageEntity,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -37,9 +39,11 @@ from telegram.request import HTTPXRequest
 
 from bot import messages as texts
 from bot.access import is_authorized_user
-from bot.receipt_workflow import ReceiptAnalyzer, ReceiptWorkflow
+from bot.photo_queue import ReceiptQueue
+from bot.receipt_workflow import ReceiptAnalyzer, ReceiptWorkflow, answer_callback
 from bot.retry_service import ExpenseRetryService
 from bot.daily import daily_ledger_job, local_now
+from bot.user_locks import UserLocks
 from bot.updates import (
     InstallOutcome,
     RunningVersion,
@@ -69,7 +73,7 @@ from db.database import Database, StoredExpense
 from db.ledger_snapshot import compact_ledgers
 from db.gemini_quota import GeminiQuotaStore, day_window
 from storage.archive import FileArchive
-from storage.pending import PendingReceiptStore
+from storage.pending import MAX_PENDING_RECEIPT_BYTES, PendingReceiptStore
 
 logger = logging.getLogger(__name__)
 
@@ -97,10 +101,53 @@ ADMIN_COMMANDS = (
 )
 
 
+_LOCK_WAIT_SECONDS = 1.5
+_user_is_busy: ContextVar[bool] = ContextVar("user_is_busy", default=False)
+
+# These never change the operation in progress, so they are answered immediately.
+_UNLOCKED_ACTIONS = {
+    "home", "help", "receipt", "admin", "version", "apistatus", "hide_keyboard", "more",
+    "latest", "queue", "summary", "health", "options", "retry", "update",
+}
+_UNLOCKED_COMMANDS = {
+    "/start", "/help", "/apistatus", "/ultime", "/coda", "/riepilogo", "/riprova",
+    "/testbilancio", "/aggiornaopzioni", "/aggiorna",
+}
+
+
+def _user_to_lock(update: object) -> int | None:
+    """Return the user whose operation this update can change, if any."""
+    if not isinstance(update, Update) or update.effective_user is None:
+        return None
+    user_id = update.effective_user.id
+    query = update.callback_query
+    if query is not None:
+        data = str(query.data)
+        unlocked = data == "receipt:noop" or data.startswith(("summary:", "admin:update:")) or (
+            data.startswith("menu:") and data.removeprefix("menu:") in _UNLOCKED_ACTIONS
+        )
+        return None if unlocked else user_id
+    # Edited messages run commands too, so they need the same lock.
+    message = update.effective_message
+    if message is None or not message.text:
+        # Files are only saved in the queue; other content is refused.
+        return None
+    if message.entities:
+        entity = message.entities[0]
+        if entity.type == MessageEntity.BOT_COMMAND and entity.offset == 0:
+            command = message.text.split(maxsplit=1)[0].split("@", 1)[0].lower()
+            return None if command in _UNLOCKED_COMMANDS else user_id
+    elif MENU_LABELS.get(message.text.strip()) in _UNLOCKED_ACTIONS:
+        return None
+    return user_id
+
+
 class ResponsiveUpdateProcessor(BaseUpdateProcessor):
-    def __init__(self) -> None:
+    """Run updates concurrently, keeping only each user's own changes in sequence."""
+
+    def __init__(self, locks: UserLocks | None = None) -> None:
         super().__init__(max_concurrent_updates=32)
-        self._workflow_lock = asyncio.Lock()
+        self._locks = locks or UserLocks()
 
     async def initialize(self) -> None:
         pass
@@ -111,39 +158,70 @@ class ResponsiveUpdateProcessor(BaseUpdateProcessor):
     async def do_process_update(
         self, update: object, coroutine: Awaitable[object]
     ) -> None:
-        query = update.callback_query if isinstance(update, Update) else None
-        if query is not None and query.data in {
-            "menu:home", "menu:help", "menu:receipt", "menu:admin", "menu:version",
-            "receipt:noop", "menu:apistatus",
-        }:
+        user_id = _user_to_lock(update)
+        if user_id is None:
             await coroutine
             return
-        message = update.message if isinstance(update, Update) else None
-        if (
-            message is not None
-            and not message.entities
-            and MENU_LABELS.get((message.text or "").strip()) in _READ_ONLY_ACTIONS
-        ):
-            await coroutine
-            return
-        if message is not None and message.text and message.entities:
-            entity = message.entities[0]
-            command = message.text.split(maxsplit=1)[0].split("@", 1)[0].lower()
-            if (
-                entity.type == MessageEntity.BOT_COMMAND
-                and entity.offset == 0
-                and command in {"/start", "/help", "/apistatus"}
-            ):
+        lock = self._locks.get(user_id)
+        try:
+            await asyncio.wait_for(lock.acquire(), _LOCK_WAIT_SECONDS)
+        except TimeoutError:
+            # Without the lock, authorize_update only answers that the bot is busy.
+            token = _user_is_busy.set(True)
+            try:
                 await coroutine
-                return
-        # Keep state changes and submissions sequential, but let read-only help bypass them.
-        async with self._workflow_lock:
+            finally:
+                _user_is_busy.reset(token)
+            return
+        try:
             await coroutine
+        finally:
+            lock.release()
 
 
 async def configure_bot_menu(application: Application) -> None:
-    await application.bot.set_my_commands(USER_COMMANDS)
-    await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    try:
+        await application.bot.set_my_commands(USER_COMMANDS)
+        await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except TelegramError as error:
+        # The menu is only a convenience: the bot must start anyway.
+        logger.warning("Could not configure the bot menu: %s", type(error).__name__)
+
+
+async def recover_interrupted_work(application: Application) -> None:
+    """Resume what a restart interrupted, without ever saving to the portal."""
+    settings: Settings = application.bot_data["settings"]
+    database: Database = application.bot_data["database"]
+    workflow: ReceiptWorkflow = application.bot_data["receipt_workflow"]
+    queue: ReceiptQueue = application.bot_data["receipt_queue"]
+    interrupted = await asyncio.to_thread(
+        database.list_users_in_state, "analyzing", "submitting"
+    )
+    for user_id, state in interrupted:
+        if not is_authorized_user(user_id, settings.allowed_user_ids):
+            continue
+        try:
+            if state == "submitting":
+                await workflow.recover_submission(user_id, application.bot)
+                continue
+            await workflow.cancel_current(user_id)
+            # A receipt still in the queue is simply read again.
+            if await asyncio.to_thread(database.count_queued_album_photos, user_id) == 0:
+                await application.bot.send_message(user_id, texts.RESTART_RECEIPT_LOST)
+        except (TelegramError, sqlite3.Error, OSError, ValueError) as error:
+            logger.error("Could not recover interrupted work: %s", type(error).__name__)
+    for user_id in await asyncio.to_thread(database.list_users_with_queued_photos):
+        if is_authorized_user(user_id, settings.allowed_user_ids):
+            queue.kick(user_id, application.bot)
+
+
+async def _on_startup(application: Application) -> None:
+    await configure_bot_menu(application)
+    await recover_interrupted_work(application)
+
+
+async def _on_stop(application: Application) -> None:
+    await application.bot_data["receipt_queue"].shutdown()
 
 
 def _ipv4_telegram_request() -> HTTPXRequest:
@@ -161,13 +239,15 @@ def create_application(
     analyzer: ReceiptAnalyzer | None = None,
     bilancio_client: BilancioClient | None = None,
 ) -> Application:
+    user_locks = UserLocks()
     application = (
         Application.builder()
         .token(settings.bot_token)
         .request(_ipv4_telegram_request())
         .get_updates_request(_ipv4_telegram_request())
-        .concurrent_updates(ResponsiveUpdateProcessor())
-        .post_init(configure_bot_menu)
+        .concurrent_updates(ResponsiveUpdateProcessor(user_locks))
+        .post_init(_on_startup)
+        .post_stop(_on_stop)
         .build()
     )
     workflow = ReceiptWorkflow(
@@ -181,6 +261,8 @@ def create_application(
     application.bot_data["settings"] = settings
     application.bot_data["database"] = database
     application.bot_data["receipt_workflow"] = workflow
+    application.bot_data["receipt_queue"] = ReceiptQueue(workflow, database, user_locks)
+    application.bot_data["intake_locks"] = UserLocks()
     application.bot_data["bilancio_client"] = bilancio_client
     application.bot_data["retry_service"] = None
     application.bot_data["update_store"] = UpdateStatusStore(
@@ -236,7 +318,7 @@ def create_application(
             data={"refresh": True},
         )
     application.add_handler(TypeHandler(Update, authorize_update), group=-1)
-    application.add_handler(TypeHandler(Update, sync_operation_menu), group=1)
+    application.add_handler(TypeHandler(Update, offer_compact_menu), group=1)
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
@@ -284,7 +366,7 @@ def create_application(
         )
     )
     application.add_handler(
-        TypeHandler(Update, resume_queued_album_photos),
+        TypeHandler(Update, kick_receipt_queue),
         group=2,
     )
     application.add_error_handler(telegram_error_handler)
@@ -301,6 +383,15 @@ async def authorize_update(
     if not is_authorized_user(user_id, settings.allowed_user_ids):
         logger.warning("Ignored unauthorized Telegram update")
         raise ApplicationHandlerStop
+    if _user_is_busy.get():
+        if update.callback_query is not None:
+            await answer_callback(update.callback_query, texts.BUSY)
+        elif update.message is not None:
+            try:
+                await update.message.reply_text(texts.BUSY_MESSAGE)
+            except TelegramError as error:
+                logger.warning("Could not send busy notice: %s", type(error).__name__)
+        raise ApplicationHandlerStop
 
 
 async def start_command(
@@ -310,15 +401,26 @@ async def start_command(
     if update.message is None:
         return
     settings: Settings = context.application.bot_data["settings"]
+    await _send_home(update.message, update, context)
     if _is_admin(update, settings):
-        await context.bot.set_my_commands(
-            ADMIN_COMMANDS,
-            scope=BotCommandScopeChat(chat_id=settings.admin_user_id),
-        )
-    await update.message.reply_text(
+        try:
+            await context.bot.set_my_commands(
+                ADMIN_COMMANDS,
+                scope=BotCommandScopeChat(chat_id=settings.admin_user_id),
+            )
+        except TelegramError as error:
+            logger.warning("Could not set admin commands: %s", type(error).__name__)
+
+
+async def _send_home(
+    message: Message, update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    await message.reply_text(
         _home_text(await _test_mode(context, settings), admin=_is_admin(update, settings)),
-        reply_markup=await _current_menu_keyboard(update, context),
+        reply_markup=_menu_keyboard(),
     )
+    await _record_menu_version(update, context)
 
 
 async def _test_mode(context: ContextTypes.DEFAULT_TYPE, settings: Settings) -> bool:
@@ -331,7 +433,6 @@ def _home_text(test_mode: bool, *, admin: bool = False) -> str:
 
 
 def _navigation_rows(*, admin: bool = False) -> list[list[InlineKeyboardButton]]:
-    # The main menu lives in the persistent reply keyboard; only admin tools need "Back".
     if admin:
         return [[InlineKeyboardButton(texts.BACK_BUTTON, callback_data="menu:admin")]]
     return []
@@ -342,88 +443,72 @@ def _navigation_keyboard(*, admin: bool = False) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(rows) if rows else None
 
 
-def _menu_keyboard(admin: bool, *, pending: bool = False) -> ReplyKeyboardMarkup:
-    rows = [
-        [texts.MENU_RECEIPT_BUTTON, texts.MENU_INCOME_BUTTON],
-        [texts.MENU_SUMMARY_BUTTON, texts.MENU_LATEST_BUTTON],
-        [texts.MENU_QUEUE_BUTTON, texts.MENU_HELP_BUTTON],
-    ]
-    if admin:
-        rows.append([texts.MENU_ADMIN_BUTTON, texts.MENU_API_STATUS_BUTTON])
-    if pending:
-        rows.append([texts.MENU_CANCEL_BUTTON])
-    rows.append([texts.MENU_HIDE_BUTTON])
+# Increase it whenever the reply keyboard changes, so that every user receives the new one.
+_MENU_VERSION = 1
+
+
+def _menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        rows,
+        [
+            [texts.MENU_RECEIPT_BUTTON, texts.MENU_INCOME_BUTTON],
+            [texts.MENU_SUMMARY_BUTTON, texts.MENU_MORE_BUTTON],
+        ],
         resize_keyboard=True,
-        is_persistent=True,
+        is_persistent=False,
         input_field_placeholder=texts.MENU_PLACEHOLDER,
     )
 
 
-async def _current_menu_keyboard(
-    update: Update, context: ContextTypes.DEFAULT_TYPE,
-    *, admin_menu: bool = False, test_mode: bool | None = None,
-) -> ReplyKeyboardMarkup:
-    settings: Settings = context.application.bot_data["settings"]
-    database: Database = context.application.bot_data["database"]
+def _more_keyboard(admin: bool, *, pending: bool = False) -> InlineKeyboardMarkup:
+    def button(text: str, action: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(text, callback_data=f"menu:{action}")
+
+    rows = [
+        [button(texts.MENU_LATEST_BUTTON, "latest")],
+        [button(texts.MENU_QUEUE_BUTTON, "queue")],
+        [button(texts.MENU_HELP_BUTTON, "help"), button(texts.MENU_HIDE_BUTTON, "hide_keyboard")],
+    ]
+    if admin:
+        rows.append([button(texts.MENU_ADMIN_BUTTON, "admin")])
+    if pending:
+        rows.append([button(texts.MENU_CANCEL_BUTTON, "cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _record_menu_version(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    pending = user is not None and await asyncio.to_thread(
-        database.get_conversation_state, user.id
-    ) is not None
-    if user is not None:
-        visibility = context.application.bot_data.setdefault("operation_menu_visibility", {})
-        visibility[user.id] = pending
-        screens = context.application.bot_data.setdefault("operation_menu_screens", {})
-        screens[user.id] = admin_menu
-    if admin_menu:
-        mode = await _test_mode(context, settings) if test_mode is None else test_mode
-        return _admin_keyboard(mode, pending=pending)
-    return _menu_keyboard(_is_admin(update, settings), pending=pending)
+    if user is None:
+        return
+    database: Database = context.application.bot_data["database"]
+    try:
+        await asyncio.to_thread(database.set_menu_version, user.id, _MENU_VERSION)
+    except sqlite3.Error as error:
+        logger.warning("Could not store menu version: %s", type(error).__name__)
 
 
-async def sync_operation_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    settings: Settings = context.application.bot_data["settings"]
+async def offer_compact_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Replace once the larger keyboard that older versions left in the user's chat."""
     user = update.effective_user
     message = getattr(update, "effective_message", None) or update.message
-    if user is None or message is None or not is_authorized_user(user.id, settings.allowed_user_ids):
+    if user is None or message is None:
         return
+    checked: set[int] = context.application.bot_data.setdefault("menu_checked", set())
+    if user.id in checked:
+        return
+    checked.add(user.id)
     database: Database = context.application.bot_data["database"]
     try:
-        pending = await asyncio.to_thread(database.get_conversation_state, user.id) is not None
-    except sqlite3.Error as error:
-        logger.error("Could not read operation menu state: %s", type(error).__name__)
-        await message.reply_text(texts.OPERATION_MENU_FAILED)
+        if await asyncio.to_thread(database.get_menu_version, user.id) >= _MENU_VERSION:
+            return
+        await message.reply_text(texts.MENU_COMPACT_NOTICE, reply_markup=_menu_keyboard())
+    except (sqlite3.Error, TelegramError) as error:
+        checked.discard(user.id)
+        logger.warning("Could not offer the compact menu: %s", type(error).__name__)
         return
-    visibility = context.application.bot_data.setdefault("operation_menu_visibility", {})
-    if visibility.get(user.id, False) == pending:
-        return
-    if pending and (
-        getattr(message, "photo", None) is not None
-        or getattr(message, "document", None) is not None
-    ):
-        visibility[user.id] = pending
-        return
-    try:
-        screens = context.application.bot_data.get("operation_menu_screens", {})
-        if _is_admin(update, settings) and screens.get(user.id, False):
-            keyboard = _admin_keyboard(await _test_mode(context, settings), pending=pending)
-        else:
-            keyboard = _menu_keyboard(_is_admin(update, settings), pending=pending)
-        await message.reply_text(
-            texts.OPERATION_MENU_ACTIVE if pending else texts.OPERATION_MENU_FINISHED,
-            reply_markup=keyboard,
-        )
-    except sqlite3.Error as error:
-        logger.error("Could not read operation menu mode: %s", type(error).__name__)
-        await message.reply_text(texts.OPERATION_MENU_FAILED)
-        return
-    except TelegramError as error:
-        logger.warning("Could not refresh operation menu: %s", type(error).__name__)
-        return
-    visibility[user.id] = pending
+    await _record_menu_version(update, context)
 
 
+# Labels of older keyboards stay here: they may still be visible in some chats.
 MENU_LABELS = {
     texts.MENU_RECEIPT_BUTTON: "receipt",
     texts.MENU_INCOME_BUTTON: "income",
@@ -444,27 +529,26 @@ MENU_LABELS = {
     texts.MENU_CLEAN_BUTTON: "clean",
     texts.MENU_API_STATUS_BUTTON: "apistatus",
     texts.MENU_HIDE_BUTTON: "hide_keyboard",
-}
-_READ_ONLY_ACTIONS = {
-    "home", "help", "receipt", "admin", "version", "apistatus", "hide_keyboard"
+    texts.MENU_MORE_BUTTON: "more",
 }
 _ADMIN_ACTIONS = {
     "admin", "manual", "health", "options", "version", "update", "clean", "test_on", "test_off", "apistatus",
 }
 
 
-def _admin_keyboard(test_mode: bool = False, *, pending: bool = False) -> ReplyKeyboardMarkup:
+def _admin_keyboard(test_mode: bool = False) -> InlineKeyboardMarkup:
     rows = [
-        [texts.MENU_MANUAL_BUTTON, texts.MENU_API_STATUS_BUTTON],
-        [texts.MENU_VERSION_BUTTON, texts.MENU_TEST_OFF_BUTTON if test_mode else texts.MENU_TEST_ON_BUTTON],
-        [texts.MENU_HEALTH_BUTTON, texts.MENU_OPTIONS_BUTTON],
-        [texts.MENU_CLEAN_BUTTON, texts.HOME_BUTTON],
+        [(texts.MENU_MANUAL_BUTTON, "manual"), (texts.MENU_API_STATUS_BUTTON, "apistatus")],
+        [(texts.MENU_TEST_OFF_BUTTON, "test_off") if test_mode else (texts.MENU_TEST_ON_BUTTON, "test_on")],
+        [(texts.MENU_VERSION_BUTTON, "version")],
+        [(texts.MENU_HEALTH_BUTTON, "health")],
+        [(texts.MENU_OPTIONS_BUTTON, "options")],
+        [(texts.MENU_CLEAN_BUTTON, "clean"), (texts.BACK_BUTTON, "more")],
     ]
-    if pending:
-        rows.append([texts.MENU_CANCEL_BUTTON])
-    rows.append([texts.MENU_HIDE_BUTTON])
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True,
-        input_field_placeholder=texts.MENU_PLACEHOLDER)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(text, callback_data=f"menu:{action}") for text, action in row]
+        for row in rows
+    ])
 
 
 async def _edit_menu_screen(
@@ -475,21 +559,26 @@ async def _edit_menu_screen(
         and getattr(query.message, "reply_markup", None) == keyboard
     ):
         return
-    await query.edit_message_text(text, reply_markup=keyboard)
+    try:
+        await query.edit_message_text(text, reply_markup=keyboard)
+    except BadRequest as error:
+        if "not modified" not in str(error).lower():
+            raise
+
+
+def _with_back(keyboard: InlineKeyboardMarkup | None) -> InlineKeyboardMarkup:
+    rows = list(keyboard.inline_keyboard) if keyboard is not None else []
+    if not any(button.callback_data in {"menu:more", "menu:admin"} for row in rows for button in row):
+        rows.append((InlineKeyboardButton(texts.BACK_BUTTON, callback_data="menu:more"),))
+    return InlineKeyboardMarkup(rows)
 
 
 async def _show_command_screen(
-    update: Update, text: str, keyboard: InlineKeyboardMarkup | ReplyKeyboardMarkup | None
+    update: Update, text: str, keyboard: InlineKeyboardMarkup | None, *, back: bool = True
 ) -> None:
-    if isinstance(keyboard, ReplyKeyboardMarkup):
-        # Reply keyboards cannot be attached through an edit, including legacy callbacks.
-        message = getattr(update, "effective_message", None) or update.message
-        if message is not None:
-            await message.reply_text(text, reply_markup=keyboard)
-        return
     query = getattr(update, "callback_query", None)
     if query is not None:
-        await _edit_menu_screen(query, text, keyboard)
+        await _edit_menu_screen(query, text, _with_back(keyboard) if back else keyboard)
         return
     if update.message is not None:
         await update.message.reply_text(text, reply_markup=keyboard)
@@ -503,9 +592,9 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     admin = _is_admin(update, settings)
     action = str(query.data).removeprefix("menu:")
     if action in _ADMIN_ACTIONS and not admin:
-        await query.answer(texts.ADMIN_ONLY)
+        await answer_callback(query, texts.ADMIN_ONLY)
         return
-    await query.answer()
+    await answer_callback(query)
     await _run_menu_action(update, context, action, admin)
 
 
@@ -535,14 +624,21 @@ async def _run_menu_action(
                 texts.MENU_HIDDEN,
                 reply_markup=ReplyKeyboardRemove(),
             )
+            await _record_menu_version(update, context)
     elif action == "home":
         # Old inline menus point here: answer with a new message that restores the keyboard.
         message = getattr(update, "effective_message", None) or update.message
         if message is not None:
-            await message.reply_text(
-                _home_text(await _test_mode(context, settings), admin=admin),
-                reply_markup=await _current_menu_keyboard(update, context),
-            )
+            await _send_home(message, update, context)
+    elif action == "more":
+        user = update.effective_user
+        database: Database = context.application.bot_data["database"]
+        pending = user is not None and await asyncio.to_thread(
+            database.get_conversation_state, user.id
+        ) is not None
+        await _show_command_screen(
+            update, texts.MENU_MORE, _more_keyboard(admin, pending=pending), back=False
+        )
     elif action == "help":
         await _show_command_screen(
             update, ADMIN_HELP_TEXT if admin else USER_HELP_TEXT, None
@@ -554,10 +650,10 @@ async def _run_menu_action(
         await _show_command_screen(
             update,
             texts.MENU_ADMIN + (f"\n\n{texts.MODE_TRIAL}" if test_mode else ""),
-            await _current_menu_keyboard(update, context, admin_menu=True, test_mode=test_mode),
+            _admin_keyboard(test_mode),
         )
     elif action in {"test_on", "test_off"}:
-        database: Database = context.application.bot_data["database"]
+        database = context.application.bot_data["database"]
         enabled = action == "test_on"
         try:
             await asyncio.to_thread(database.set_test_mode, enabled)
@@ -571,7 +667,7 @@ async def _run_menu_action(
         await _show_command_screen(
             update,
             texts.MODE_CHANGED.format(mode=texts.MODE_TRIAL) if enabled else texts.TEST_DISABLED,
-            await _current_menu_keyboard(update, context, admin_menu=True, test_mode=enabled),
+            _admin_keyboard(enabled),
         )
     elif action == "version":
         status = await asyncio.to_thread(_version_status, context, settings)
@@ -592,7 +688,7 @@ async def _run_menu_action(
             "cancel": cancel_command, "health": test_bilancio_command,
             "options": refresh_options_command, "update": update_command,
             "clean": clean_command,
-            "apistatus": api_status_command,
+            "apistatus": api_status_command, "drop_photos": drop_photos_command,
         }
         handler = handlers.get(action)
         if handler is None:
@@ -727,7 +823,7 @@ async def update_callback(
     query = update.callback_query
     if query is None:
         return
-    await query.answer()
+    await answer_callback(query)
     settings: Settings = context.application.bot_data["settings"]
     if not _is_admin(update, settings):
         return
@@ -912,41 +1008,65 @@ async def cancel_command(
     workflow: ReceiptWorkflow = context.application.bot_data["receipt_workflow"]
     was_cancelled = await workflow.cancel_current(update.effective_user.id)
     if was_cancelled:
-        await message.reply_text(texts.CANCELLED, reply_markup=await _current_menu_keyboard(update, context))
+        await message.reply_text(texts.CANCELLED)
     else:
-        await message.reply_text(texts.NOTHING_TO_CANCEL, reply_markup=await _current_menu_keyboard(update, context))
+        await message.reply_text(texts.NOTHING_TO_CANCEL)
 
 
 async def receive_receipt(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
+    """Save the file reference at once; ReceiptQueue reads the receipts in order."""
     message = update.message
     user = update.effective_user
-    if message is not None and user is not None and message.media_group_id is not None:
-        database: Database = context.application.bot_data["database"]
-        update_data = update.to_dict()
-        message_data = update_data.get("message")
-        if isinstance(message_data, dict):
-            message_data.pop("caption", None)
-            message_data.pop("caption_entities", None)
+    if message is None or user is None:
+        return
+    size = message.photo[-1].file_size if message.photo else getattr(message.document, "file_size", None)
+    if size is not None and size > MAX_PENDING_RECEIPT_BYTES:
+        await message.reply_text(texts.FILE_TOO_LARGE)
+        return
+    database: Database = context.application.bot_data["database"]
+    update_data = update.to_dict()
+    message_data = update_data.get("message")
+    if isinstance(message_data, dict):
+        message_data.pop("caption", None)
+        message_data.pop("caption_entities", None)
+    intake_locks: UserLocks = context.application.bot_data["intake_locks"]
+    # Updates run concurrently: this lock keeps the files in the order they were sent.
+    async with intake_locks.get(user.id):
         first_in_group = await asyncio.to_thread(
             database.enqueue_album_photo,
             user.id,
-            message.media_group_id,
+            message.media_group_id or f"single:{message.message_id}",
             update_data,
         )
-        if first_in_group:
-            await message.reply_text(texts.RECEIPT_ALBUM_QUEUED)
+        queued = await asyncio.to_thread(database.count_queued_album_photos, user.id)
+        state = await asyncio.to_thread(database.get_conversation_state, user.id)
+    if message.media_group_id is not None:
+        notice = texts.RECEIPT_ALBUM_QUEUED if first_in_group else None
+    else:
+        # The receipt being read is still in the queue, but it is not waiting.
+        waiting = queued - (1 if state is None or state[0] == "analyzing" else 0)
+        notice = texts.RECEIPT_QUEUED.format(count=waiting) if waiting > 0 else None
+    if notice is None:
         return
+    try:
+        await message.reply_text(notice)
+    except TelegramError as error:
+        logger.warning("Could not acknowledge queued receipt: %s", type(error).__name__)
 
-    workflow: ReceiptWorkflow = context.application.bot_data["receipt_workflow"]
-    await workflow.receive_receipt(
-        update, context, on_pending=lambda: sync_operation_menu(update, context)
-    )
+
+async def kick_receipt_queue(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    user = update.effective_user
+    if user is not None:
+        context.application.bot_data["receipt_queue"].kick(user.id, context.bot)
 
 
-async def resume_queued_album_photos(
+async def drop_photos_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
@@ -954,33 +1074,12 @@ async def resume_queued_album_photos(
     if user is None:
         return
     database: Database = context.application.bot_data["database"]
-    if await asyncio.to_thread(database.get_conversation_state, user.id) is not None:
-        return
-
-    workflow: ReceiptWorkflow = context.application.bot_data["receipt_workflow"]
-    while True:
-        queued_photo = await asyncio.to_thread(
-            database.get_next_queued_album_photo, user.id
-        )
-        if queued_photo is None:
-            return
-        queued_update = Update.de_json(queued_photo.update_data, context.bot)
-        if queued_update is None:
-            raise ValueError("Stored album photo update could not be restored")
-        await workflow.receive_receipt(
-            queued_update,
-            context,
-            on_pending=lambda: sync_operation_menu(queued_update, context),
-        )
-        await asyncio.to_thread(
-            database.remove_queued_album_photo,
-            queued_photo.queue_id,
-            user.id,
-        )
-        if await asyncio.to_thread(
-            database.get_conversation_state, user.id
-        ) is not None:
-            return
+    queue: ReceiptQueue = context.application.bot_data["receipt_queue"]
+    removed = await asyncio.to_thread(
+        database.clear_queued_album_photos, user.id, keep_first=queue.is_reading(user.id)
+    )
+    queue.discard_prepared(user.id)
+    await _show_command_screen(update, texts.PHOTOS_CLEARED.format(count=removed), None)
 
 
 async def receipt_text(
@@ -1052,20 +1151,28 @@ async def queue_command(
         database.list_retryable_expenses,
         update.effective_user.id,
     )
-    if not expenses:
-        await _show_command_screen(update, texts.QUEUE_EMPTY, _navigation_keyboard())
-        return
-    lines = [texts.QUEUE_HEADER]
-    for expense in expenses:
-        lines.append(texts.expense_row(expense.payload, expense.status, queued=True))
-    lines.extend(("", texts.QUEUE_FOOTER))
+    queue: ReceiptQueue = context.application.bot_data["receipt_queue"]
+    user_id = update.effective_user.id
+    waiting = await asyncio.to_thread(database.count_queued_album_photos, user_id)
+    waiting -= 1 if waiting and queue.is_reading(user_id) else 0
+    sections: list[str] = []
+    rows: list[list[InlineKeyboardButton]] = []
+    if waiting:
+        sections.append(texts.PHOTOS_WAITING.format(count=waiting))
+        rows.append([InlineKeyboardButton(
+            texts.CLEAR_PHOTOS_BUTTON, callback_data="menu:drop_photos"
+        )])
+    if expenses:
+        lines = [texts.QUEUE_HEADER]
+        for expense in expenses:
+            lines.append(texts.expense_row(expense.payload, expense.status, queued=True))
+        lines.extend(("", texts.QUEUE_FOOTER))
+        sections.append("\n".join(lines))
+        rows.append([InlineKeyboardButton(texts.MENU_RETRY, callback_data="menu:retry")])
     await _show_command_screen(
         update,
-        "\n".join(lines),
-        InlineKeyboardMarkup([
-            [InlineKeyboardButton(texts.MENU_RETRY, callback_data="menu:retry")],
-            *_navigation_rows(),
-        ]),
+        "\n\n".join(sections) or texts.QUEUE_EMPTY,
+        InlineKeyboardMarkup(rows) if rows else None,
     )
 
 
@@ -1090,6 +1197,7 @@ async def retry_command(
     if requested == 0:
         await message.reply_text(texts.NOTHING_TO_RETRY, reply_markup=_navigation_keyboard())
         return
+    await message.reply_text(texts.RETRY_PROGRESS)
     summary = await service.process_due(
         context.bot,
         telegram_user_id=update.effective_user.id,
@@ -1218,7 +1326,15 @@ async def summary_command(
         return
     settings: Settings = context.application.bot_data["settings"]
     start_year = scout_year_start(local_now(settings.timezone).date())
-    progress = await message.reply_text(_summary_progress_text(start_year), reply_markup=_navigation_keyboard())
+    # Set before waiting for Telegram: a second tap must not start another read.
+    context.application.bot_data[_SUMMARY_RUNNING_KEY] = True
+    try:
+        progress = await message.reply_text(
+            _summary_progress_text(start_year), reply_markup=_navigation_keyboard()
+        )
+    except BaseException:
+        context.application.bot_data[_SUMMARY_RUNNING_KEY] = False
+        raise
     _schedule_summary(
         context,
         chat_id=progress.chat_id,
@@ -1243,16 +1359,21 @@ async def summary_callback(
             raise ValueError("Invalid summary callback")
         start_year = int(parts[-1])
     except (IndexError, ValueError):
-        await query.answer()
+        await answer_callback(query)
         return
     if not current_start - 20 <= start_year <= current_start:
-        await query.answer()
+        await answer_callback(query)
         return
     if context.application.bot_data.get(_SUMMARY_RUNNING_KEY):
-        await query.answer(texts.SUMMARY_BUSY)
+        await answer_callback(query, texts.SUMMARY_BUSY)
         return
-    await query.answer()
-    await query.edit_message_text(_summary_progress_text(start_year))
+    context.application.bot_data[_SUMMARY_RUNNING_KEY] = True
+    await answer_callback(query)
+    try:
+        await query.edit_message_text(_summary_progress_text(start_year))
+    except BaseException:
+        context.application.bot_data[_SUMMARY_RUNNING_KEY] = False
+        raise
     _schedule_summary(
         context,
         chat_id=query.message.chat_id,
@@ -1348,6 +1469,7 @@ async def test_bilancio_command(
             texts.PORTAL_UNAVAILABLE, reply_markup=_navigation_keyboard(admin=True)
         )
         return
+    await message.reply_text(texts.HEALTH_PROGRESS)
     try:
         await client.health_check()
     except ManualPortalLoginRequired as error:
@@ -1482,7 +1604,7 @@ async def clean_callback(
     query = update.callback_query
     if query is None:
         return
-    await query.answer()
+    await answer_callback(query)
     settings: Settings = context.application.bot_data["settings"]
     if not _is_admin(update, settings):
         return
@@ -1490,6 +1612,13 @@ async def clean_callback(
         await query.edit_message_text(texts.CLEAN_CANCELLED, reply_markup=_navigation_keyboard(admin=True))
         return
     database: Database = context.application.bot_data["database"]
+    workflow: ReceiptWorkflow = context.application.bot_data["receipt_workflow"]
+    if workflow.is_busy:
+        await query.edit_message_text(
+            texts.CLEAN_BUSY, reply_markup=_navigation_keyboard(admin=True)
+        )
+        return
+    context.application.bot_data["receipt_queue"].discard_prepared()
     counts = await asyncio.to_thread(database.clear_history)
     data_path = Path(settings.data_path)
     removed_files = await asyncio.to_thread(

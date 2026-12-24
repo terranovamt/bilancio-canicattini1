@@ -29,16 +29,13 @@ from bot.application import (
     manual_income_command,
     manual_expense_command,
     menu_text,
-    sync_operation_menu,
     menu_callback,
     ledger_summary_job,
     preload_options_job,
     preload_portal_options,
     queue_command,
     refresh_options_command,
-    receive_receipt,
     retry_command,
-    resume_queued_album_photos,
     start_command,
     summary_callback,
     summary_command,
@@ -146,9 +143,17 @@ class BotApplicationTests(unittest.IsolatedAsyncioTestCase):
                 entered.set()
                 await release.wait()
 
-            first_task = asyncio.create_task(processor.process_update(object(), slow()))
+            change = Update.de_json({
+                "update_id": 9,
+                "message": {
+                    "message_id": 9, "date": 0, "text": "12,50",
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {"id": 12345, "is_bot": False, "first_name": "Test"},
+                },
+            }, application.bot)
+            first_task = asyncio.create_task(processor.process_update(change, slow()))
             await asyncio.wait_for(entered.wait(), timeout=1)
-            queued_task = asyncio.create_task(processor.process_update(object(), second()))
+            queued_task = asyncio.create_task(processor.process_update(change, second()))
             try:
                 for command in ("/start", "/help", "/start@example_bot", "/apistatus"):
                     update = Update.de_json(
@@ -231,6 +236,8 @@ class BotApplicationTests(unittest.IsolatedAsyncioTestCase):
             database = Database(Path(temporary.name) / "test.sqlite3")
             database.initialize()
             bot_data["database"] = database
+        bot_data.setdefault("receipt_queue", Mock(is_reading=Mock(return_value=False)))
+        bot_data.setdefault("receipt_workflow", SimpleNamespace(is_busy=False))
         return SimpleNamespace(application=SimpleNamespace(bot_data=bot_data))
 
     async def test_unauthorized_update_is_stopped_and_logged_without_user_id(self) -> None:
@@ -337,200 +344,6 @@ class BotApplicationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(database.get_conversation_state(12345))
 
-    async def test_receipt_photo_menu_sync_does_not_send_an_extra_status_message(self) -> None:
-        context = self.make_context(
-            settings=make_settings(),
-            operation_menu_visibility={},
-        )
-        database = context.application.bot_data["database"]
-        database.save_conversation_state(12345, "awaiting_receipt_data", {})
-        message = SimpleNamespace(photo=[object()], document=None, reply_text=AsyncMock())
-        update = SimpleNamespace(
-            effective_user=SimpleNamespace(id=12345),
-            effective_message=message,
-            message=message,
-        )
-
-        await sync_operation_menu(update, context)
-
-        message.reply_text.assert_not_awaited()
-        self.assertTrue(context.application.bot_data["operation_menu_visibility"][12345])
-
-    async def test_album_photos_are_queued_once_per_group_while_receipt_is_active(self) -> None:
-        workflow = SimpleNamespace(receive_receipt=AsyncMock())
-        context = self.make_context(settings=make_settings(), receipt_workflow=workflow)
-        database = context.application.bot_data["database"]
-        database.save_conversation_state(12345, "awaiting_receipt_data", {})
-        updates = []
-        for index in range(2):
-            message = SimpleNamespace(
-                media_group_id="album-1",
-                reply_text=AsyncMock(),
-            )
-            update_data = {
-                "update_id": index + 1,
-                "message": {
-                    "message_id": index + 1,
-                    "date": 0,
-                    "chat": {"id": 12345, "type": "private"},
-                    "from": {
-                        "id": 12345,
-                        "is_bot": False,
-                        "first_name": "Test",
-                    },
-                    "media_group_id": "album-1",
-                    "photo": [{
-                        "file_id": f"photo-{index}",
-                        "file_unique_id": f"unique-{index}",
-                        "width": 1,
-                        "height": 1,
-                    }],
-                },
-            }
-            updates.append(
-                SimpleNamespace(
-                    effective_user=SimpleNamespace(id=12345),
-                    effective_message=message,
-                    message=message,
-                    to_dict=Mock(return_value=update_data),
-                )
-            )
-
-        for update in updates:
-            await receive_receipt(update, context)
-
-        first = database.get_next_queued_album_photo(12345)
-        self.assertIsNotNone(first)
-        assert first is not None
-        self.assertEqual(first.media_group_id, "album-1")
-        self.assertEqual(first.update_data["message"]["message_id"], 1)
-        updates[0].message.reply_text.assert_awaited_once_with(
-            texts.RECEIPT_ALBUM_QUEUED
-        )
-        updates[1].message.reply_text.assert_not_awaited()
-        workflow.receive_receipt.assert_not_awaited()
-
-    async def test_album_starts_in_queue_without_reporting_an_active_receipt(self) -> None:
-        workflow = SimpleNamespace(receive_receipt=AsyncMock())
-        context = self.make_context(settings=make_settings(), receipt_workflow=workflow)
-        context.bot = None
-        database = context.application.bot_data["database"]
-        processed = []
-
-        async def receive_queued(photo_update, context, *, on_pending):
-            processed.append(photo_update.message.message_id)
-            database.save_conversation_state(
-                12345, "awaiting_receipt_data", {}
-            )
-
-        context.application.bot_data["receipt_workflow"] = SimpleNamespace(
-            receive_receipt=receive_queued
-        )
-        updates = []
-        for index in range(2):
-            message_id = 11 + index
-            message = SimpleNamespace(
-                media_group_id="album-idle",
-                reply_text=AsyncMock(),
-            )
-            update_data = {
-                "update_id": message_id,
-                "message": {
-                    "message_id": message_id,
-                    "date": 0,
-                    "chat": {"id": 12345, "type": "private"},
-                    "from": {
-                        "id": 12345,
-                        "is_bot": False,
-                        "first_name": "Test",
-                    },
-                    "media_group_id": "album-idle",
-                    "photo": [{
-                        "file_id": f"photo-{index}",
-                        "file_unique_id": f"unique-{index}",
-                        "width": 1,
-                        "height": 1,
-                    }],
-                },
-            }
-            updates.append(SimpleNamespace(
-                effective_user=SimpleNamespace(id=12345),
-                effective_message=message,
-                message=message,
-                to_dict=Mock(return_value=update_data),
-            ))
-
-        for update in updates:
-            await receive_receipt(update, context)
-        self.assertEqual(
-            updates[0].message.reply_text.await_args.args[0],
-            texts.RECEIPT_ALBUM_QUEUED,
-        )
-        updates[1].message.reply_text.assert_not_awaited()
-        workflow.receive_receipt.assert_not_awaited()
-
-        await resume_queued_album_photos(updates[0], context)
-        self.assertEqual(processed, [11])
-        database.delete_conversation_state(12345)
-        await resume_queued_album_photos(updates[0], context)
-        self.assertEqual(processed, [11, 12])
-        self.assertIsNone(database.get_next_queued_album_photo(12345))
-
-    async def test_queued_album_photos_resume_one_at_a_time_after_each_receipt(self) -> None:
-        context = self.make_context()
-        database = context.application.bot_data["database"]
-        processed: list[object] = []
-
-        async def receive(update, context, *, on_pending):
-            processed.append(update.message.message_id)
-            database.save_conversation_state(12345, "awaiting_receipt_data", {})
-
-        queued_updates = []
-        for index in range(2):
-            queued_updates.append(
-                {
-                    "update_id": index + 1,
-                    "message": {
-                        "message_id": index + 1,
-                        "date": 0,
-                        "chat": {"id": 12345, "type": "private"},
-                        "from": {
-                            "id": 12345,
-                            "is_bot": False,
-                            "first_name": "Test",
-                        },
-                        "media_group_id": "album-2",
-                        "photo": [{
-                            "file_id": f"photo-{index}",
-                            "file_unique_id": f"unique-{index}",
-                            "width": 1,
-                            "height": 1,
-                        }],
-                    },
-                }
-            )
-            database.enqueue_album_photo(
-                12345,
-                "album-2",
-                queued_updates[-1],
-            )
-        workflow = SimpleNamespace(receive_receipt=receive)
-        context.application.bot_data["receipt_workflow"] = workflow
-        context.bot = None
-        current_update = SimpleNamespace(effective_user=SimpleNamespace(id=12345))
-
-        await resume_queued_album_photos(current_update, context)
-        self.assertEqual(processed, [1])
-        next_photo = database.get_next_queued_album_photo(12345)
-        self.assertIsNotNone(next_photo)
-        assert next_photo is not None
-        self.assertEqual(next_photo.update_data["message"]["message_id"], 2)
-
-        database.delete_conversation_state(12345)
-        await resume_queued_album_photos(current_update, context)
-        self.assertEqual(processed, [1, 2])
-        self.assertIsNone(database.get_next_queued_album_photo(12345))
-
     async def test_start_message_is_in_italian(self) -> None:
         message = SimpleNamespace(reply_text=AsyncMock())
         update = SimpleNamespace(
@@ -548,16 +361,16 @@ class BotApplicationTests(unittest.IsolatedAsyncioTestCase):
         message.reply_text.assert_awaited_once()
         keyboard = message.reply_text.await_args.kwargs["reply_markup"]
         self.assertIsInstance(keyboard, ReplyKeyboardMarkup)
-        self.assertTrue(keyboard.is_persistent)
+        self.assertFalse(keyboard.is_persistent)
         self.assertTrue(keyboard.resize_keyboard)
         buttons = [button for row in keyboard.keyboard for button in row]
         labels = [button.text for button in buttons]
         self.assertNotIn(texts.MENU_MANUAL_BUTTON, labels)
         self.assertIn(texts.MENU_INCOME_BUTTON, labels)
-        self.assertIn(texts.MENU_ADMIN_BUTTON, labels)
+        self.assertIn(texts.MENU_MORE_BUTTON, labels)
         admin_buttons = [
             button.text
-            for row in _admin_keyboard().keyboard
+            for row in _admin_keyboard().inline_keyboard
             for button in row
         ]
         self.assertEqual(admin_buttons[0], texts.MENU_MANUAL_BUTTON)
@@ -961,7 +774,14 @@ class BotApplicationTests(unittest.IsolatedAsyncioTestCase):
             query = SimpleNamespace(
                 data="admin:clean:yes", answer=AsyncMock(), edit_message_text=AsyncMock()
             )
-            await clean_callback(SimpleNamespace(callback_query=query, effective_user=user), context)
+            clean = SimpleNamespace(callback_query=query, effective_user=user)
+            context.application.bot_data["receipt_workflow"].is_busy = True
+            await clean_callback(clean, context)
+            self.assertEqual(query.edit_message_text.await_args.args[0], texts.CLEAN_BUSY)
+            self.assertIsNotNone(database.get_expense("e1"))
+
+            context.application.bot_data["receipt_workflow"].is_busy = False
+            await clean_callback(clean, context)
 
             self.assertIsNone(database.get_expense("e1"))
             self.assertFalse((root / "data" / "pending" / "r.jpg").exists())

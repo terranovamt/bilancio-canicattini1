@@ -27,6 +27,6 @@ class MainTests(unittest.TestCase):
             bot_main.main()
 
         application.run_polling.assert_called_once_with(
-            allowed_updates=None,
+            allowed_updates=["message", "callback_query"],
             bootstrap_retries=-1,
         )

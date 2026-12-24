@@ -121,6 +121,12 @@ class Database:
                     test_mode INTEGER NOT NULL CHECK (test_mode IN (0, 1))
                 );
 
+                CREATE TABLE IF NOT EXISTS menu_versions (
+                    telegram_user_id INTEGER PRIMARY KEY
+                        CHECK (telegram_user_id > 0),
+                    version INTEGER NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS retry_queue_due_idx
                     ON retry_queue(next_attempt_at);
                 CREATE INDEX IF NOT EXISTS expenses_user_created_idx
@@ -729,6 +735,67 @@ class Database:
                 (queue_id, telegram_user_id),
             )
         return cursor.rowcount > 0
+
+    def count_queued_album_photos(self, telegram_user_id: int) -> int:
+        with self._connection() as connection:
+            return connection.execute(
+                "SELECT COUNT(*) FROM queued_album_photos WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            ).fetchone()[0]
+
+    def clear_queued_album_photos(self, telegram_user_id: int, *, keep_first: bool = False) -> int:
+        """Drop waiting files; keep_first preserves the one already being read."""
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM queued_album_photos
+                WHERE telegram_user_id = ? AND (
+                    ? = 0 OR queue_id > (
+                        SELECT MIN(queue_id) FROM queued_album_photos
+                        WHERE telegram_user_id = ?
+                    )
+                )
+                """,
+                (telegram_user_id, int(keep_first), telegram_user_id),
+            )
+        return cursor.rowcount
+
+    def list_users_with_queued_photos(self) -> list[int]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT DISTINCT telegram_user_id FROM queued_album_photos"
+            ).fetchall()
+        return [row["telegram_user_id"] for row in rows]
+
+    def list_users_in_state(self, *states: str) -> list[tuple[int, str]]:
+        placeholders = ", ".join("?" for _ in states)
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT telegram_user_id, state FROM conversation_states
+                WHERE state IN ({placeholders})
+                """,
+                states,
+            ).fetchall()
+        return [(row["telegram_user_id"], row["state"]) for row in rows]
+
+    def get_menu_version(self, telegram_user_id: int) -> int:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT version FROM menu_versions WHERE telegram_user_id = ?",
+                (telegram_user_id,),
+            ).fetchone()
+        return row["version"] if row is not None else 0
+
+    def set_menu_version(self, telegram_user_id: int, version: int) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO menu_versions (telegram_user_id, version) VALUES (?, ?)
+                ON CONFLICT(telegram_user_id) DO UPDATE SET version = excluded.version
+                """,
+                (telegram_user_id, version),
+            )
 
     def transaction_type_usage(
         self,

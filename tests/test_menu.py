@@ -11,6 +11,9 @@ from dataclasses import replace
 
 from telegram import Bot, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
 
+from telegram.error import BadRequest, NetworkError
+from telegram.ext import ApplicationHandlerStop
+
 from bot import application, messages
 from bot.receipt_workflow import ReceiptWorkflow
 from config import Settings
@@ -22,51 +25,66 @@ from vision.receipt_schema import ReceiptData
 
 
 class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
-    def test_paired_layouts_include_cancel_and_keyboard_hide_rows(self) -> None:
+    def test_reply_keyboard_is_small_and_everything_else_is_inline(self) -> None:
+        keyboard = application._menu_keyboard()
+        self.assertFalse(keyboard.is_persistent)
+        self.assertEqual([[b.text for b in row] for row in keyboard.keyboard], [
+            [messages.MENU_RECEIPT_BUTTON, messages.MENU_INCOME_BUTTON],
+            [messages.MENU_SUMMARY_BUTTON, messages.MENU_MORE_BUTTON],
+        ])
         for admin in (False, True):
             for pending in (False, True):
-                keyboard = application._menu_keyboard(admin, pending=pending).keyboard
-                self.assertEqual([b.text for b in keyboard[-1]], [messages.MENU_HIDE_BUTTON])
-                rows = keyboard[:-1]
-                pairs = rows[:-1] if pending else rows
-                self.assertTrue(all(len(row) == 2 for row in pairs))
-                if pending:
-                    self.assertEqual([b.text for b in rows[-1]], [messages.MENU_CANCEL_BUTTON])
-                if admin:
-                    self.assertEqual([b.text for b in pairs[-1]], [messages.MENU_ADMIN_BUTTON, messages.MENU_API_STATUS_BUTTON])
-        for mode in (False, True):
-            for pending in (False, True):
-                keyboard = application._admin_keyboard(mode, pending=pending).keyboard
-                self.assertEqual([b.text for b in keyboard[-1]], [messages.MENU_HIDE_BUTTON])
-                rows = keyboard[:-1]
-                pairs = rows[:-1] if pending else rows
-                self.assertEqual(len(pairs), 4)
-                self.assertTrue(all(len(row) == 2 for row in pairs))
-                self.assertEqual([b.text for b in pairs[0]], [messages.MENU_MANUAL_BUTTON, messages.MENU_API_STATUS_BUTTON])
-                self.assertEqual([b.text for b in pairs[1]], [
-                    messages.MENU_VERSION_BUTTON, messages.MENU_TEST_OFF_BUTTON if mode else messages.MENU_TEST_ON_BUTTON
-                ])
-                self.assertEqual([b.text for b in pairs[-1]], [messages.MENU_CLEAN_BUTTON, messages.HOME_BUTTON])
-                if pending:
-                    self.assertEqual([b.text for b in rows[-1]], [messages.MENU_CANCEL_BUTTON])
+                values = self.callback_values(application._more_keyboard(admin, pending=pending))
+                self.assertTrue({"menu:latest", "menu:queue", "menu:help"} <= set(values))
+                self.assertEqual("menu:admin" in values, admin)
+                self.assertEqual("menu:cancel" in values, pending)
+        values = self.callback_values(application._admin_keyboard())
+        self.assertTrue(all(
+            value.removeprefix("menu:") in application._ADMIN_ACTIONS | {"more"} for value in values
+        ))
+        self.assertIn("menu:more", values)
 
-    async def test_admin_screen_keeps_paired_layout_when_pending_state_changes(self) -> None:
-        await application.menu_text(self.text_update(messages.MENU_ADMIN_BUTTON), self.context)
-        await application.menu_text(self.text_update(messages.MENU_MANUAL_BUTTON), self.context)
-        active = self.text_update("active")
-        await application.sync_operation_menu(active, self.context)
-        rows = active.message.reply_text.await_args.kwargs["reply_markup"].keyboard
-        self.assertEqual([b.text for b in rows[-2]], [messages.MENU_CANCEL_BUTTON])
-        self.assertEqual([b.text for b in rows[-1]], [messages.MENU_HIDE_BUTTON])
-        self.assertEqual([b.text for b in rows[0]], [messages.MENU_MANUAL_BUTTON, messages.MENU_API_STATUS_BUTTON])
-        self.database.delete_conversation_state(12345)
-        done = self.text_update("done")
-        await application.sync_operation_menu(done, self.context)
-        rows = done.message.reply_text.await_args.kwargs["reply_markup"].keyboard
-        self.assertTrue(all(len(row) == 2 for row in rows[:-1]))
-        self.assertEqual([b.text for b in rows[-1]], [messages.MENU_HIDE_BUTTON])
-        self.assertNotIn(messages.MENU_CANCEL_BUTTON, [b.text for row in rows for b in row])
-        self.assertEqual([b.text for b in rows[-2]], [messages.MENU_CLEAN_BUTTON, messages.HOME_BUTTON])
+    async def test_compact_menu_is_offered_once_even_after_a_restart(self) -> None:
+        failed = self.text_update("ciao")
+        failed.message.reply_text.side_effect = NetworkError("synthetic")
+        await application.offer_compact_menu(failed, self.context)
+        first = self.text_update("ciao")
+        await application.offer_compact_menu(first, self.context)
+        reply = first.message.reply_text.await_args
+        self.assertEqual(reply.args[0], messages.MENU_COMPACT_NOTICE)
+        self.assertIsInstance(reply.kwargs["reply_markup"], ReplyKeyboardMarkup)
+        self.context.application.bot_data.pop("menu_checked")
+        again = self.text_update("ciao")
+        await application.offer_compact_menu(again, self.context)
+        again.message.reply_text.assert_not_awaited()
+
+        await application.menu_text(self.text_update(messages.HOME_BUTTON, 67890), self.context)
+        started = self.text_update("ciao", 67890)
+        await application.offer_compact_menu(started, self.context)
+        started.message.reply_text.assert_not_awaited()
+
+    async def test_queue_screen_can_drop_waiting_receipts(self) -> None:
+        for index in range(3):
+            self.database.enqueue_album_photo(12345, f"single:{index}", {"update_id": index})
+        self.queue.is_reading.return_value = True
+        update = self.update("queue")
+        await application.menu_callback(update, self.context)
+        rendered = self.rendered(update)
+        self.assertIn(messages.PHOTOS_WAITING.format(count=2), rendered.args[0])
+        self.assertIn("menu:drop_photos", self.callback_values(rendered.kwargs["reply_markup"]))
+
+        update = self.update("drop_photos")
+        await application.menu_callback(update, self.context)
+        self.assertEqual(self.rendered(update).args[0], messages.PHOTOS_CLEARED.format(count=2))
+        self.assertEqual(self.database.count_queued_album_photos(12345), 1)
+        self.queue.discard_prepared.assert_called_once_with(12345)
+
+    async def test_expired_callback_answer_does_not_stop_the_action(self) -> None:
+        update = self.update("help")
+        update.callback_query.answer.side_effect = BadRequest("Query is too old")
+        await application.menu_callback(update, self.context)
+        self.assertEqual(self.rendered(update).args[0], application.ADMIN_HELP_TEXT)
+        self.assertIn("menu:more", self.callback_values(self.rendered(update).kwargs["reply_markup"]))
 
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -86,8 +104,11 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
             pending_store=PendingReceiptStore(self.root / "pending"),
             archive=FileArchive(self.root / "archive"), bilancio_client=self.portal,
         )
+        self.queue = Mock()
+        self.queue.is_reading.return_value = False
         self.context = SimpleNamespace(
             application=SimpleNamespace(bot_data={
+                "receipt_queue": self.queue,
                 "settings": self.settings, "database": self.database,
                 "receipt_workflow": self.workflow, "bilancio_client": self.portal,
             })
@@ -167,9 +188,9 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
     async def test_api_status_command_and_button_are_admin_only_and_ignore_unknown_users(self) -> None:
         self.assertIn("apistatus", {command.command for command in application.ADMIN_COMMANDS})
         self.assertNotIn("apistatus", {command.command for command in application.USER_COMMANDS})
-        labels = [b.text for row in application._admin_keyboard().keyboard for b in row]
+        labels = [b.text for row in application._admin_keyboard().inline_keyboard for b in row]
         self.assertIn(messages.MENU_API_STATUS_BUTTON, labels)
-        labels = [b.text for row in application._menu_keyboard(False).keyboard for b in row]
+        labels = [b.text for row in application._more_keyboard(False).inline_keyboard for b in row]
         self.assertNotIn(messages.MENU_API_STATUS_BUTTON, labels)
         for user_id in (67890, 99999):
             update = self.text_update("/apistatus", user_id)
@@ -250,7 +271,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_install_button_is_only_inside_version_screen_not_admin_keyboard(self) -> None:
         for mode in (True, False):
-            labels = [button.text for row in application._admin_keyboard(mode).keyboard for button in row]
+            labels = [button.text for row in application._admin_keyboard(mode).inline_keyboard for button in row]
             self.assertIn(messages.MENU_VERSION_BUTTON, labels)
             self.assertNotIn(messages.MENU_UPDATE_BUTTON, labels)
         update = self.update("version")
@@ -280,7 +301,7 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
                 rendered = self.rendered(update)
                 self.assertEqual(messages.MODE_TRIAL in rendered.args[0], expected)
                 self.assertNotIn(messages.MODE_REAL, rendered.args[0])
-                labels = [b.text for row in rendered.kwargs["reply_markup"].keyboard for b in row]
+                labels = [b.text for row in rendered.kwargs["reply_markup"].inline_keyboard for b in row]
                 self.assertIn(messages.MENU_TEST_OFF_BUTTON if expected else messages.MENU_TEST_ON_BUTTON, labels)
                 home = self.update("home", user_id=67890)
                 await application.menu_callback(home, self.context)
@@ -363,8 +384,6 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.database.get_conversation_state(12345))
         reply = update.effective_message.reply_text.await_args
         self.assertEqual(reply.args[0], messages.CANCELLED)
-        self.assertIsInstance(reply.kwargs["reply_markup"], ReplyKeyboardMarkup)
-        self.assertNotIn(messages.MENU_CANCEL_BUTTON, [b.text for row in reply.kwargs["reply_markup"].keyboard for b in row])
 
     async def test_admin_tools_and_summary_accept_callback_messages(self) -> None:
         self.portal.health_check = AsyncMock()
@@ -417,17 +436,14 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         query.answer.assert_awaited_once_with()
         query.edit_message_text.assert_not_awaited()
 
-    async def test_old_home_button_restores_persistent_menu_keyboard(self) -> None:
+    async def test_old_home_button_restores_menu_keyboard(self) -> None:
         for user_id, admin in ((12345, True), (67890, False)):
             with self.subTest(admin=admin):
                 update = self.update("home", user_id=user_id)
                 await application.menu_callback(update, self.context)
                 markup = update.effective_message.reply_text.await_args.kwargs["reply_markup"]
                 self.assertIsInstance(markup, ReplyKeyboardMarkup)
-                self.assertTrue(markup.is_persistent)
-                labels = [button.text for row in markup.keyboard for button in row]
-                self.assertIn(messages.MENU_INCOME_BUTTON, labels)
-                self.assertEqual(messages.MENU_ADMIN_BUTTON in labels, admin)
+                self.assertEqual(markup, application._menu_keyboard())
 
     async def test_menu_labels_route_text_to_actions(self) -> None:
         update = self.text_update(messages.MENU_HELP_BUTTON, user_id=67890)
@@ -441,12 +457,13 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         update = self.text_update(messages.MENU_ADMIN_BUTTON)
         await application.menu_text(update, self.context)
         markup = update.message.reply_text.await_args.kwargs["reply_markup"]
-        self.assertIsInstance(markup, ReplyKeyboardMarkup)
-        self.assertTrue(markup.is_persistent)
-        labels = [b.text for row in markup.keyboard for b in row]
-        self.assertIn(messages.MENU_MANUAL_BUTTON, labels)
-        self.assertIn(messages.HOME_BUTTON, labels)
-        self.assertNotIn(messages.MENU_RECEIPT_BUTTON, labels)
+        self.assertEqual(markup, application._admin_keyboard())
+
+        for user_id, admin in ((12345, True), (67890, False)):
+            update = self.text_update(messages.MENU_MORE_BUTTON, user_id)
+            await application.menu_text(update, self.context)
+            markup = update.message.reply_text.await_args.kwargs["reply_markup"]
+            self.assertEqual(markup, application._more_keyboard(admin))
 
     async def test_all_admin_reply_labels_reject_forgery_without_mutating_state(self) -> None:
         await application.menu_text(self.text_update(messages.MENU_INCOME_BUTTON, 67890), self.context)
@@ -461,20 +478,6 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.database.get_conversation_state(67890), before)
         self.portal.create_expense.assert_not_awaited()
 
-    async def test_admin_reply_keyboard_returns_to_main_and_preserves_entry(self) -> None:
-        await application.menu_text(self.text_update(messages.MENU_INCOME_BUTTON), self.context)
-        before = self.database.get_conversation_state(12345)
-        for label in (messages.MENU_ADMIN_BUTTON, messages.HOME_BUTTON):
-            update = self.text_update(label)
-            await application.menu_text(update, self.context)
-            markup = update.message.reply_text.await_args.kwargs["reply_markup"]
-            self.assertIsInstance(markup, ReplyKeyboardMarkup)
-            self.assertTrue(markup.is_persistent)
-            labels = [b.text for row in markup.keyboard for b in row]
-            self.assertEqual(messages.HOME_BUTTON in labels, label == messages.MENU_ADMIN_BUTTON)
-            self.assertEqual(messages.MENU_RECEIPT_BUTTON in labels, label == messages.HOME_BUTTON)
-            self.assertEqual(self.database.get_conversation_state(12345), before)
-
     async def test_menu_label_during_form_is_not_taken_as_description(self) -> None:
         await application.menu_callback(self.update("income", user_id=67890), self.context)
         _, data = self.database.get_conversation_state(67890)
@@ -485,82 +488,13 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         stored = self.database.get_expense(data["expense_id"])
         self.assertTrue(stored is None or stored.payload["merchant"] is None)
 
-    async def test_cancel_button_tracks_pending_state_home_and_restart(self) -> None:
-        def labels(update):
-            return [button.text for row in update.message.reply_text.await_args.kwargs["reply_markup"].keyboard for button in row]
-
-        for user_id in (12345, 67890):
-            idle = self.text_update(messages.HOME_BUTTON, user_id)
-            await application.menu_text(idle, self.context)
-            self.assertNotIn(messages.MENU_CANCEL_BUTTON, labels(idle))
-            await application.menu_text(self.text_update(messages.MENU_INCOME_BUTTON, user_id), self.context)
-            active = self.text_update("pending", user_id)
-            await application.sync_operation_menu(active, self.context)
-            self.assertIn(messages.MENU_CANCEL_BUTTON, labels(active))
-            same = self.text_update("still pending", user_id)
-            await application.sync_operation_menu(same, self.context)
-            same.message.reply_text.assert_not_awaited()
-            self.context.application.bot_data.pop("operation_menu_visibility", None)
-            home = self.text_update(messages.HOME_BUTTON, user_id)
-            await application.menu_text(home, self.context)
-            self.assertIn(messages.MENU_CANCEL_BUTTON, labels(home))
-            cancel = self.text_update(messages.MENU_CANCEL_BUTTON, user_id)
-            await application.menu_text(cancel, self.context)
-            self.assertNotIn(messages.MENU_CANCEL_BUTTON, labels(cancel))
-            await application.sync_operation_menu(cancel, self.context)
-            cancel.message.reply_text.assert_awaited_once()
-
-    async def test_menu_removes_cancel_after_state_completion_and_ignores_unknown_users(self) -> None:
-        await application.menu_text(self.text_update(messages.MENU_INCOME_BUTTON), self.context)
-        active = self.text_update("active")
-        await application.sync_operation_menu(active, self.context)
-        self.database.delete_conversation_state(12345)
-        done = self.text_update("done")
-        await application.sync_operation_menu(done, self.context)
-        markup = done.message.reply_text.await_args.kwargs["reply_markup"]
-        self.assertNotIn(messages.MENU_CANCEL_BUTTON, [b.text for row in markup.keyboard for b in row])
-        self.assertIn(messages.MENU_ADMIN_BUTTON, [b.text for row in markup.keyboard for b in row])
-        unknown = self.text_update("pending", 99999)
-        await application.sync_operation_menu(unknown, self.context)
-        unknown.message.reply_text.assert_not_awaited()
-
-    async def test_operation_menu_errors_are_explicit_and_failed_delivery_retries(self) -> None:
-        update = self.text_update("active")
-        with patch.object(self.database, "get_conversation_state", side_effect=sqlite3.OperationalError("synthetic")):
-            await application.sync_operation_menu(update, self.context)
-        update.message.reply_text.assert_awaited_once_with(messages.OPERATION_MENU_FAILED)
-        await application.menu_text(self.text_update(messages.MENU_INCOME_BUTTON), self.context)
-        from telegram.error import NetworkError
-        failed = self.text_update("failed")
-        failed.message.reply_text.side_effect = NetworkError("synthetic")
-        await application.sync_operation_menu(failed, self.context)
-        retry = self.text_update("retry")
-        await application.sync_operation_menu(retry, self.context)
-        retry.message.reply_text.assert_awaited_once()
-
-    async def test_receipt_menu_shows_cancel_before_analysis_starts(self) -> None:
-        self.workflow._analyzer = SimpleNamespace(analyze=AsyncMock(return_value=ReceiptData(confidence=0)))
-        self.context.bot = SimpleNamespace(get_file=AsyncMock(return_value=SimpleNamespace(
-            download_as_bytearray=AsyncMock(return_value=bytearray(b"synthetic-image"))
-        )))
-        update = self.text_update("")
-        update.message.photo = [SimpleNamespace(file_id="synthetic", file_size=15)]
-        update.message.document = None
-
-        async def analyze(file_bytes, file_name):
-            self.assertTrue(self.context.application.bot_data["operation_menu_visibility"][12345])
-            rendered = [
-                call.kwargs.get("reply_markup") for call in update.message.reply_text.await_args_list
-            ]
-            self.assertTrue(any(
-                isinstance(markup, InlineKeyboardMarkup)
-                and markup.inline_keyboard[0][0].callback_data == "receipt:cancel"
-                for markup in rendered
-            ))
-            return ReceiptData(confidence=0)
-
-        self.workflow._analyzer.analyze.side_effect = analyze
-        await application.receive_receipt(update, self.context)
+    async def test_more_menu_offers_cancel_only_during_an_operation(self) -> None:
+        for pending in (False, True, False):
+            update = self.update("more")
+            await application.menu_callback(update, self.context)
+            values = self.callback_values(self.rendered(update).kwargs["reply_markup"])
+            self.assertEqual("menu:cancel" in values, pending)
+            await application.menu_callback(self.update("cancel" if pending else "income"), self.context)
 
     async def test_unknown_action_has_explicit_message_and_home_button(self) -> None:
         update = self.update("unknown")
@@ -568,57 +502,84 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         reply = update.callback_query.edit_message_text.await_args
         self.assertEqual(reply.args[0], messages.MENU_UNKNOWN)
 
-    async def test_read_only_menu_bypasses_slow_work_but_actions_do_not(self) -> None:
+    def real_update(self, *, data: str | None = None, text: str = "", user_id: int = 12345) -> Update:
+        message = {
+            "message_id": 1, "date": 0, "text": text or "Menu",
+            "chat": {"id": user_id, "type": "private"},
+            "from": {"id": user_id, "is_bot": False, "first_name": "Test"},
+        }
+        content = {"message": message}
+        if data is not None:
+            content = {"callback_query": {
+                "id": "test", "chat_instance": "test", "from": message["from"],
+                "data": data, "message": message,
+            }}
+        return Update.de_json({"update_id": 1, **content}, Bot(self.settings.bot_token))
+
+    def test_edited_command_uses_the_same_lock(self) -> None:
+        message = self.real_update(text="/annulla").message.to_dict()
+        update = Update.de_json(
+            {"update_id": 1, "edited_message": message}, Bot(self.settings.bot_token)
+        )
+        self.assertEqual(application._user_to_lock(update), 12345)
+
+    async def test_slow_operation_blocks_only_changes_by_the_same_user(self) -> None:
         processor = application.ResponsiveUpdateProcessor()
-        bot = Bot(self.settings.bot_token)
         entered = asyncio.Event()
         release = asyncio.Event()
-        mutation = AsyncMock()
 
         async def slow() -> None:
             entered.set()
             await release.wait()
 
-        def callback_update(action: str) -> Update:
-            return Update.de_json({
-                "update_id": 1,
-                "callback_query": {
-                    "id": "test", "chat_instance": "test",
-                    "from": {"id": 12345, "is_bot": False, "first_name": "Test"},
-                    "data": f"menu:{action}",
-                    "message": {
-                        "message_id": 1, "date": 0,
-                        "chat": {"id": 12345, "type": "private"}, "text": "Menu",
-                    },
-                },
-            }, bot)
+        async def change(update: Update, applied: AsyncMock) -> None:
+            await application.authorize_update(update, self.context)
+            await applied()
 
-        blocked = asyncio.create_task(processor.process_update(object(), slow()))
+        blocked = asyncio.create_task(
+            processor.process_update(self.real_update(data="receipt:save"), slow())
+        )
         await asyncio.wait_for(entered.wait(), timeout=1)
-        queued = asyncio.create_task(processor.process_update(callback_update("manual"), mutation()))
         try:
-            for action in ("home", "help", "receipt", "admin", "version", "apistatus"):
-                response = AsyncMock()
+            free = [
+                self.real_update(data=f"menu:{action}")
+                for action in ("home", "help", "more", "latest", "queue", "summary", "version")
+            ]
+            free += [self.real_update(text=label) for label in (
+                messages.MENU_HELP_BUTTON, messages.MENU_SUMMARY_BUTTON, messages.MENU_MORE_BUTTON,
+            )]
+            free += [
+                self.real_update(data="receipt:save", user_id=67890),
+                self.real_update(text="12,50", user_id=67890),
+            ]
+            for update in free:
+                applied = AsyncMock()
                 await asyncio.wait_for(
-                    processor.process_update(callback_update(action), response()), timeout=0.5
+                    processor.process_update(update, change(update, applied)), timeout=0.5
                 )
-                response.assert_awaited_once()
-                mutation.assert_not_awaited()
-            for label in (messages.MENU_HELP_BUTTON, messages.MENU_RECEIPT_BUTTON, messages.MENU_API_STATUS_BUTTON):
-                response = AsyncMock()
-                text_update = Update.de_json({
-                    "update_id": 3,
-                    "message": {
-                        "message_id": 3, "date": 0, "text": label,
-                        "chat": {"id": 12345, "type": "private"},
-                        "from": {"id": 12345, "is_bot": False, "first_name": "Test"},
-                    },
-                }, bot)
-                await asyncio.wait_for(
-                    processor.process_update(text_update, response()), timeout=0.5
-                )
-                response.assert_awaited_once()
+                applied.assert_awaited_once()
+
+            with (
+                patch("bot.application._LOCK_WAIT_SECONDS", 0.01),
+                patch("telegram.CallbackQuery.answer", new=AsyncMock()) as answer,
+                patch("telegram.Message.reply_text", new=AsyncMock()) as reply,
+            ):
+                for update in (
+                    self.real_update(data="receipt:save"), self.real_update(data="menu:clean"),
+                    self.real_update(text="12,50"),
+                ):
+                    applied = AsyncMock()
+                    with self.assertRaises(ApplicationHandlerStop):
+                        await processor.process_update(update, change(update, applied))
+                    applied.assert_not_awaited()
+            self.assertEqual(
+                [call.args[0] for call in answer.await_args_list], [messages.BUSY] * 2
+            )
+            reply.assert_awaited_once_with(messages.BUSY_MESSAGE)
         finally:
             release.set()
-            await asyncio.gather(blocked, queued)
-        mutation.assert_awaited_once()
+            await blocked
+        applied = AsyncMock()
+        update = self.real_update(text="12,50")
+        await processor.process_update(update, change(update, applied))
+        applied.assert_awaited_once()
