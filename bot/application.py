@@ -18,9 +18,10 @@ from telegram import (
     MenuButtonCommands,
     MessageEntity,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
 )
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -351,6 +352,7 @@ def _menu_keyboard(admin: bool, *, pending: bool = False) -> ReplyKeyboardMarkup
         rows.append([texts.MENU_ADMIN_BUTTON, texts.MENU_API_STATUS_BUTTON])
     if pending:
         rows.append([texts.MENU_CANCEL_BUTTON])
+    rows.append([texts.MENU_HIDE_BUTTON])
     return ReplyKeyboardMarkup(
         rows,
         resize_keyboard=True,
@@ -396,6 +398,12 @@ async def sync_operation_menu(update: Update, context: ContextTypes.DEFAULT_TYPE
     visibility = context.application.bot_data.setdefault("operation_menu_visibility", {})
     if visibility.get(user.id, False) == pending:
         return
+    if pending and (
+        getattr(message, "photo", None) is not None
+        or getattr(message, "document", None) is not None
+    ):
+        visibility[user.id] = pending
+        return
     try:
         screens = context.application.bot_data.get("operation_menu_screens", {})
         if _is_admin(update, settings) and screens.get(user.id, False):
@@ -435,8 +443,11 @@ MENU_LABELS = {
     texts.MENU_UPDATE_BUTTON: "update",
     texts.MENU_CLEAN_BUTTON: "clean",
     texts.MENU_API_STATUS_BUTTON: "apistatus",
+    texts.MENU_HIDE_BUTTON: "hide_keyboard",
 }
-_READ_ONLY_ACTIONS = {"home", "help", "receipt", "admin", "version", "apistatus"}
+_READ_ONLY_ACTIONS = {
+    "home", "help", "receipt", "admin", "version", "apistatus", "hide_keyboard"
+}
 _ADMIN_ACTIONS = {
     "admin", "manual", "health", "options", "version", "update", "clean", "test_on", "test_off", "apistatus",
 }
@@ -451,6 +462,7 @@ def _admin_keyboard(test_mode: bool = False, *, pending: bool = False) -> ReplyK
     ]
     if pending:
         rows.append([texts.MENU_CANCEL_BUTTON])
+    rows.append([texts.MENU_HIDE_BUTTON])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True,
         input_field_placeholder=texts.MENU_PLACEHOLDER)
 
@@ -516,7 +528,14 @@ async def _run_menu_action(
     update: Update, context: ContextTypes.DEFAULT_TYPE, action: str, admin: bool
 ) -> None:
     settings: Settings = context.application.bot_data["settings"]
-    if action == "home":
+    if action == "hide_keyboard":
+        message = getattr(update, "effective_message", None) or update.message
+        if message is not None:
+            await message.reply_text(
+                texts.MENU_HIDDEN,
+                reply_markup=ReplyKeyboardRemove(),
+            )
+    elif action == "home":
         # Old inline menus point here: answer with a new message that restores the keyboard.
         message = getattr(update, "effective_message", None) or update.message
         if message is not None:
@@ -1516,6 +1535,9 @@ async def telegram_error_handler(
 ) -> None:
     error = context.error
     if error is None:
+        return
+    if isinstance(error, NetworkError):
+        logger.warning("Telegram network error during update: %s", type(error).__name__)
         return
     if not isinstance(update, Update) or update.effective_message is None:
         job = getattr(context, "job", None)

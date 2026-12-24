@@ -157,9 +157,21 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_progress_updates_original_message_without_exposing_partial_data(self) -> None:
         async def analyze_with_progress(file_bytes, file_name, *, on_progress):
             await asyncio.sleep(0.025)
-            on_progress(AnalysisProgress(AnalysisPhase.READING_IMAGE))
+            on_progress(
+                AnalysisProgress(
+                    AnalysisPhase.READING_IMAGE,
+                    model="internal-model",
+                    notice="using_model",
+                )
+            )
             await asyncio.sleep(0.025)
-            on_progress(AnalysisProgress(AnalysisPhase.WRITING, 42))
+            on_progress(
+                AnalysisProgress(
+                    AnalysisPhase.WRITING,
+                    42,
+                    model="internal-model",
+                )
+            )
             await asyncio.sleep(0.025)
             return self.analyzer.receipt
 
@@ -168,9 +180,9 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.receipt_workflow._ANALYSIS_PROGRESS_INTERVAL_SECONDS", 0.01):
             result = await self.workflow._analyze_receipt(b"image", "test.png", progress)
         rendered = [call.args[0] for call in progress.edit_text.await_args_list]
-        self.assertTrue(any("Non ho ancora ricevuto dati" in text for text in rendered))
-        self.assertTrue(any("OCR locale in corso" in text for text in rendered))
-        self.assertTrue(any("42 caratteri finora" in text for text in rendered))
+        self.assertTrue(any("Leggo il testo della ricevuta" in text for text in rendered))
+        self.assertTrue(any("Completo i dati della ricevuta" in text for text in rendered))
+        self.assertFalse(any("internal-model" in text or "Gemini" in text for text in rendered))
         self.assertEqual(rendered[-1], texts.ANALYSIS_FINISHED)
         self.assertFalse(any("Negozio" in text for text in rendered))
         self.assertEqual(result, self.analyzer.receipt)
@@ -192,7 +204,7 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
             result = await self.workflow._analyze_receipt(b"image", "test.png", progress)
         self.assertEqual(result, self.analyzer.receipt)
 
-    async def test_gemini_notices_are_sent_even_for_fast_analysis_and_deduplicated(self) -> None:
+    async def test_gemini_fallback_notices_are_not_sent_during_analysis(self) -> None:
         async def analyze_with_progress(file_bytes, file_name, *, on_progress):
             event = AnalysisProgress(AnalysisPhase.LOADING_MODEL, model="synthetic", notice="quota_warning")
             on_progress(event)
@@ -204,10 +216,7 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         progress = SimpleNamespace(edit_text=AsyncMock(), reply_text=AsyncMock())
         result = await self.workflow._analyze_receipt(b"image", "test.png", progress)
         self.assertEqual(result, self.analyzer.receipt)
-        progress.reply_text.assert_awaited_once()
-        text = progress.reply_text.await_args.args[0]
-        self.assertEqual(text.count("soglia di avviso"), 1)
-        self.assertIn("migliori dati disponibili", text)
+        progress.reply_text.assert_not_awaited()
 
     async def test_gemini_chain_partial_is_persisted_and_only_missing_date_is_requested(self) -> None:
         portal = FakeBilancioClient()
@@ -383,6 +392,11 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         message, update, context = self.make_photo_update(b"receipt")
         await self.workflow.receive_receipt(update, context)
         self.assertIsNotNone(self.database.get_conversation_state(12345))
+        progress_markup = message.reply_text.await_args_list[0].kwargs["reply_markup"]
+        self.assertEqual(
+            progress_markup.inline_keyboard[0][0].callback_data,
+            "receipt:cancel",
+        )
         context.bot.get_file.assert_awaited_once_with(
             "telegram-file-id", connect_timeout=30, read_timeout=120
         )

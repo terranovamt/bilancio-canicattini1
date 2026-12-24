@@ -40,11 +40,12 @@ La modalità è indicata per tutti. Se l'amministratore ha attivato la prova, l'
 [📊 Riepilogo] [📋 Ultime operazioni]
 [⏳ Operazioni in attesa] [❓ Aiuto]
 [⚙️ Amministrazione] [📊 Stato API]
+[⌨️ Nascondi tastiera]
 ```
 
 **⚙️ Amministrazione** sostituisce la tastiera persistente in basso con gli strumenti amministratore:
 
-Tutti i pulsanti sono a coppie. **✖️ Annulla operazione** appare solo durante un inserimento attivo, da solo nell'ultima riga a tutta larghezza, sia nel menu principale sia in Amministrazione. Sparisce alla conclusione o all'annullamento. Il menu rilegge lo stato anche con `/start` e dopo un riavvio; le operazioni già in coda non fanno comparire questo pulsante. I pulsanti «Annulla» nel riepilogo attivo e `/annulla` restano disponibili.
+I pulsanti sono a coppie, con **⌨️ Nascondi tastiera** nell'ultima riga. **✖️ Annulla operazione** appare durante un inserimento attivo, da sola sopra quella riga. Sparisce alla conclusione o all'annullamento. Il menu rilegge lo stato anche con `/start` e dopo un riavvio; le operazioni già in coda non fanno comparire questo pulsante. Durante la lettura di uno scontrino puoi annullare dal messaggio di avanzamento; i pulsanti «Annulla» nei riepiloghi e `/annulla` restano disponibili. Nascondere la tastiera non annulla né modifica l'inserimento; `/start` la mostra di nuovo.
 
 La schermata Amministrazione contiene:
 
@@ -53,6 +54,7 @@ La schermata Amministrazione contiene:
 [🔖 Versione e aggiornamenti] [🧪 Attiva modalità prova]
 [🔌 Verifica collegamento] [🔄 Aggiorna casse e tipologie]
 [🧹 Pulisci cronologia] [🏠 Menu principale]
+[⌨️ Nascondi tastiera]
 ```
 
 Versione attiva e disponibile vengono mostrate nella schermata **Versione e aggiornamenti**, con **Installa aggiornamento** e **Indietro**. Il pulsante di installazione apre la conferma, non installa subito. La pulizia mantiene la propria conferma.
@@ -85,7 +87,7 @@ Alla fine ti mostro il riepilogo: «Accetta» registra, «Modifica» ti permette
 📋 Ultime operazioni: controlla le tue registrazioni.
 ⏳ Operazioni in attesa: consulta gli elementi da riprovare o verificare.
 
-Aprire il menu non annulla un inserimento in corso. Per interromperlo premi «Annulla operazione».
+Aprire il menu non annulla un inserimento in corso. Per interromperlo premi «Annulla operazione». Per nascondere i pulsanti premi «Nascondi tastiera»; invia `/start` per mostrarli di nuovo.
 ```
 
 Per l'amministratore si aggiunge:

@@ -130,7 +130,7 @@ Se invii più foto insieme in un album Telegram, ogni foto viene trattata come u
 
 ### Attesa dell'analisi immagini
 
-Il bot propone solo dati validati, da confermare prima della registrazione. Durante l'attesa aggiorna lo stesso messaggio ogni 30 secondi indicando la fase e il modello Gemini: preparazione dell'immagine, OCR locale, invio e scrittura dei dati (con il numero di caratteri ricevuti). Non mostra frammenti della ricevuta o del ragionamento. Con la catena attiva, se nessun modello legge tutto con sufficiente affidabilità, conserva la migliore proposta parziale, avvisa e chiede solo i campi mancanti.
+Il bot propone solo dati validati, da confermare prima della registrazione. Durante l'attesa aggiorna lo stesso messaggio ogni 30 secondi con una frase breve: prepara la foto, legge il testo e completa i dati. Non mostra nomi dei modelli, quote, frammenti della ricevuta o dettagli interni. Se la lettura è parziale, conserva i dati affidabili e chiede solo i campi mancanti.
 
 Il limite predefinito è **600 secondi (10 minuti)** per l'analisi, compresa la preparazione dell'immagine. Se scade o la risposta si interrompe, il file resta conservato e il bot chiede i dati a mano. `/start` e l'aiuto restano disponibili durante l'attesa.
 
@@ -160,7 +160,7 @@ GEMINI_TIMEOUT_SECONDS=600
 
 `GEMINI_MODELS` prevale su `GEMINI_MODEL`, che puoi mantenere per tornare al singolo modello. Per disabilitare la catena svuota anche `GEMINI_RPM_LIMITS` e `GEMINI_RPD_LIMITS`. La modalità singolo modello conserva il comportamento precedente, senza il nuovo contatore delle quote.
 
-Il bot prepara immagini e OCR una sola volta; tutti i tentativi condividono il timeout totale. Passa al successivo per letture incomplete, non valide o con affidabilità sotto 0,7, risposte non utilizzabili, modelli assenti (404), quote (429) o errori del servizio. Si ferma alla prima lettura completa e affidabile. Errori di chiave, richiesta (400), connessione e timeout non avviano altre richieste inutili. Il mittente riceve un riepilogo dei modelli provati, degli eventuali limiti e del recupero parziale; nessuna registrazione avviene senza «Accetta».
+Il bot prepara immagini e OCR una sola volta; tutti i tentativi condividono il timeout totale. Passa al successivo per letture incomplete, non valide o con affidabilità sotto 0,7, risposte non utilizzabili, modelli assenti (404), quote (429) o errori del servizio. Si ferma alla prima lettura completa e affidabile. Errori di chiave, richiesta (400), connessione e timeout non avviano altre richieste inutili. I tentativi e le quote non generano messaggi separati in chat; nessuna registrazione avviene senza «Accetta».
 
 Le prenotazioni atomiche delle richieste e le attese sono persistite in `DATA_PATH/gemini.sqlite3`: il riavvio non azzera il conteggio. Si conta anche un tentativo fallito, in modo prudente. Avviso al superamento della soglia configurata (80%), non ad ogni richiesta. Il minuto è una finestra mobile di 60 secondi; il giorno del contatore riparte a mezzanotte `America/Los_Angeles`, anche con ora legale. Le attese sono mostrate nell'ora configurata del bot.
 
@@ -170,9 +170,9 @@ L'amministratore può consultare **Amministrazione → 📊 Stato API** oppure `
 
 Nel menu Amministrazione resta **Versione e aggiornamenti**; **Installa aggiornamento** è dentro quella schermata, senza un secondo pulsante duplicato nel menu. Restano il comando `/aggiorna`, la conferma prima dell'installazione e il pulsante nelle notifiche di nuova versione.
 
-I menu fissi hanno **due pulsanti per riga**. Per l'admin, nel menu principale **Amministrazione** è affiancato da **Stato API**. Dentro Amministrazione le coppie sono: Inserisci a mano / Stato API, Versione e aggiornamenti / Modalità prova, Verifica collegamento / Aggiorna casse e tipologie, Pulisci cronologia / Menu principale. L'unica eccezione è **Annulla operazione**, visibile quando serve **da solo nell'ultima riga**, a tutta larghezza, anche in Amministrazione. I messaggi generati premendo i pulsanti restano in chat. La disposizione è consultabile nelle [anteprime](docs/PREVIEW_MESSAGGI_TELEGRAM.md).
+I menu fissi hanno **due pulsanti per riga**. Per l'admin, nel menu principale **Amministrazione** è affiancato da **Stato API**. Dentro Amministrazione le coppie sono: Inserisci a mano / Stato API, Versione e aggiornamenti / Modalità prova, Verifica collegamento / Aggiorna casse e tipologie, Pulisci cronologia / Menu principale. **Annulla operazione** compare da sola quando serve; l'ultima riga contiene sempre **⌨️ Nascondi tastiera**. I messaggi generati premendo i pulsanti restano in chat. La disposizione è consultabile nelle [anteprime](docs/PREVIEW_MESSAGGI_TELEGRAM.md).
 
-**Annulla operazione** compare nel menu principale solo se c'è un inserimento in corso, non per gli elementi già nella coda dei ritentativi. La tastiera si aggiorna all'avvio dell'inserimento (per gli scontrini dopo aver conservato il file, prima dell'analisi), alla conclusione e all'annullamento. Aprire il menu o usare `/start` rilegge lo stato persistente, anche dopo un riavvio. Un breve messaggio segnala il cambio di tastiera, senza ripeterlo ad ogni campo. Restano i pulsanti «Annulla» dentro l'inserimento e il comando `/annulla`; durante una lavorazione lunga le azioni che modificano lo stato restano sequenziali.
+**Annulla operazione** compare nel menu principale solo se c'è un inserimento in corso, non per gli elementi già nella coda dei ritentativi. Durante la lettura di uno scontrino puoi anche annullare direttamente dal messaggio di avanzamento; il bot non invia un secondo avviso solo per aggiornare il menu. Aprire il menu o usare `/start` rilegge lo stato persistente, anche dopo un riavvio. Restano il comando `/annulla` e i pulsanti «Annulla» nei riepiloghi; durante una lavorazione lunga le azioni che modificano lo stato restano sequenziali.
 
 ### Menu e opzioni contabili
 
@@ -183,6 +183,7 @@ Per usare il bot non occorre ricordare i comandi:
 3. Se sei amministratore, **⚙️ Amministrazione** sostituisce la stessa tastiera in basso con **✍️ Inserisci a mano** e gli strumenti di gestione, tutti protetti dai permessi. **💰 Nuova entrata** resta nel menu principale per tutti gli utenti autorizzati. La modalità prova/reale è indicata per tutti.
 4. Nella tastiera amministratore premi **🏠 Menu principale** per ripristinare quella principale. Negli strumenti resta anche **⬅️ Indietro**. Cambiare menu non cancella i dati di un inserimento già aperto.
 5. Per interrompere un inserimento premi **Annulla** nel suo messaggio, oppure **✖️ Annulla operazione** nel menu in basso.
+6. Per liberare spazio sotto la chat premi **⌨️ Nascondi tastiera**. Per mostrarla di nuovo invia `/start`.
 
 In **Amministrazione** trovi modalità prova, verifica del collegamento, aggiornamento casse e tipologie, versione e aggiornamenti del bot, pulizia della cronologia. **Attiva modalità prova** disabilita i salvataggi nel portale per tutti i nuovi inserimenti; **Torna ai salvataggi reali** ripristina il funzionamento normale. Installazione degli aggiornamenti e pulizia mantengono le proprie conferme. Versione attiva e disponibile si consultano da **Versione e aggiornamenti**.
 

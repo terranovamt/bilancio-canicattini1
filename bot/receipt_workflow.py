@@ -169,11 +169,7 @@ def _analysis_progress_text(progress: AnalysisProgress | None, seconds: int) -> 
     template = (
         texts.ANALYSIS_WAITING if progress is None else _ANALYSIS_PHASE_TEXTS[progress.phase]
     )
-    characters = progress.characters if progress is not None else 0
-    rendered = template.format(seconds=seconds, characters=characters)
-    if progress is not None and progress.model:
-        rendered += texts.GEMINI_MODEL_PROGRESS.format(model=progress.model)
-    return rendered
+    return template.format(seconds=seconds)
 
 
 class ReceiptAnalyzer(Protocol):
@@ -324,7 +320,10 @@ class ReceiptWorkflow:
             )
             stage = "progress_message"
             progress_message = await message.reply_text(
-                texts.RECEIPT_PROGRESS, connect_timeout=30, read_timeout=30
+                texts.RECEIPT_PROGRESS,
+                reply_markup=self._navigation_keyboard(cancel=True),
+                connect_timeout=30,
+                read_timeout=30,
             )
         except NetworkError as error:
             logger.warning(
@@ -463,17 +462,10 @@ class ReceiptWorkflow:
         started = asyncio.get_running_loop().time()
         latest: AnalysisProgress | None = None
         updated = False
-        notices: list[str] = []
 
         def on_progress(progress: AnalysisProgress) -> None:
             nonlocal latest
             latest = progress
-            if progress.notice is not None:
-                notice = texts.gemini_notice(
-                    progress.notice, progress.model, progress.retry_at, self._settings.timezone
-                )
-                if notice not in notices:
-                    notices.append(notice)
 
         async def edit_progress(text: str) -> None:
             try:
@@ -504,17 +496,6 @@ class ReceiptWorkflow:
                 pass
             if updated:
                 await edit_progress(texts.ANALYSIS_FINISHED)
-            if notices:
-                try:
-                    chunk = ""
-                    for notice in notices:
-                        if chunk and len(chunk) + len(notice) + 1 > 3800:
-                            await progress_message.reply_text(chunk, connect_timeout=10, read_timeout=10)
-                            chunk = ""
-                        chunk = f"{chunk}\n{notice}" if chunk else notice
-                    await progress_message.reply_text(chunk, connect_timeout=10, read_timeout=10)
-                except TelegramError as error:
-                    logger.warning("Could not send Gemini analysis notices: %s", type(error).__name__)
 
     async def handle_text(
         self,

@@ -5,8 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from pathlib import Path
 
-from telegram import ReplyKeyboardMarkup, Update
-from telegram.error import TimedOut
+from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import ApplicationHandlerStop
 
 from bot.application import (
@@ -28,6 +28,8 @@ from bot.application import (
     latest_expenses_command,
     manual_income_command,
     manual_expense_command,
+    menu_text,
+    sync_operation_menu,
     menu_callback,
     ledger_summary_job,
     preload_options_job,
@@ -284,6 +286,75 @@ class BotApplicationTests(unittest.IsolatedAsyncioTestCase):
             chat_id=12345,
             text=texts.UNEXPECTED_ERROR,
         )
+
+    async def test_network_errors_do_not_send_a_misleading_unexpected_error(self) -> None:
+        update = Update.de_json(
+            {
+                "update_id": 1,
+                "message": {
+                    "message_id": 1,
+                    "date": 0,
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {"id": 12345, "is_bot": False, "first_name": "Test"},
+                    "text": "test",
+                },
+            },
+            None,
+        )
+        context = self.make_context(settings=make_settings())
+        context.bot = SimpleNamespace(send_message=AsyncMock())
+        context.error = NetworkError("temporary network failure")
+
+        with self.assertLogs("bot.application", level="WARNING") as captured:
+            await telegram_error_handler(update, context)
+
+        self.assertIn("Telegram network error", "\n".join(captured.output))
+        self.assertNotIn("temporary network failure", "\n".join(captured.output))
+        context.bot.send_message.assert_not_awaited()
+
+    async def test_hide_keyboard_removes_markup_without_cancelling_operation(self) -> None:
+        context = self.make_context(settings=make_settings())
+        database = context.application.bot_data["database"]
+        database.save_conversation_state(12345, "awaiting_receipt_data", {})
+        message = SimpleNamespace(
+            text=texts.MENU_HIDE_BUTTON,
+            reply_text=AsyncMock(),
+        )
+        update = SimpleNamespace(
+            message=message,
+            effective_message=message,
+            effective_user=SimpleNamespace(id=12345),
+            callback_query=None,
+        )
+
+        await menu_text(update, context)
+
+        message.reply_text.assert_awaited_once()
+        self.assertEqual(message.reply_text.await_args.args[0], texts.MENU_HIDDEN)
+        self.assertIsInstance(
+            message.reply_text.await_args.kwargs["reply_markup"],
+            ReplyKeyboardRemove,
+        )
+        self.assertIsNotNone(database.get_conversation_state(12345))
+
+    async def test_receipt_photo_menu_sync_does_not_send_an_extra_status_message(self) -> None:
+        context = self.make_context(
+            settings=make_settings(),
+            operation_menu_visibility={},
+        )
+        database = context.application.bot_data["database"]
+        database.save_conversation_state(12345, "awaiting_receipt_data", {})
+        message = SimpleNamespace(photo=[object()], document=None, reply_text=AsyncMock())
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345),
+            effective_message=message,
+            message=message,
+        )
+
+        await sync_operation_menu(update, context)
+
+        message.reply_text.assert_not_awaited()
+        self.assertTrue(context.application.bot_data["operation_menu_visibility"][12345])
 
     async def test_album_photos_are_queued_once_per_group_while_receipt_is_active(self) -> None:
         workflow = SimpleNamespace(receive_receipt=AsyncMock())

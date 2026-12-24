@@ -7,7 +7,6 @@ from decimal import Decimal
 from typing import Mapping
 from zoneinfo import ZoneInfo
 
-GEMINI_MODEL_PROGRESS = "\nGemini · {model}"
 GEMINI_NOTICES = {
     "using_model": "Gemini · provo {model}.",
     "quota_warning": "{model}: raggiunta la soglia di avviso delle richieste contate dal bot.",
@@ -110,13 +109,15 @@ MENU_LATEST_BUTTON = "📋 Ultime operazioni"
 MENU_QUEUE_BUTTON = "⏳ Operazioni in attesa"
 MENU_HELP_BUTTON = "❓ Aiuto"
 MENU_CANCEL_BUTTON = "✖️ Annulla operazione"
+MENU_HIDE_BUTTON = "⌨️ Nascondi tastiera"
+MENU_HIDDEN = "Tastiera nascosta. Invia /start per mostrarla di nuovo."
 RECEIPT_PREVIEW_INITIAL = "Ricevuta originale: confrontala con i dati del riepilogo prima di confermare."
 RECEIPT_PREVIEW_FINAL = "Ricevuta originale: controlla i dati del riepilogo finale prima di premere «Accetta»."
 RECEIPT_PREVIEW_FAILED = (
     "⚠️ Non riesco a mostrarti la ricevuta qui. Controlla il file che hai inviato "
     "prima di confermare i dati; non ho registrato nulla."
 )
-OPERATION_MENU_ACTIVE = "Hai un'operazione in corso: nel menu puoi annullarla."
+OPERATION_MENU_ACTIVE = "⏳ Operazione in corso. Puoi annullarla dal menu."
 OPERATION_MENU_FINISHED = "Operazione conclusa: menu aggiornato."
 OPERATION_MENU_FAILED = "❌ Non riesco a verificare l'operazione in corso per aggiornare il menu."
 MENU_ADMIN_BUTTON = "⚙️ Amministrazione"
@@ -272,28 +273,22 @@ CORRECTED_COPY_FAILED = (
     "la copia corretta. L'operazione prosegue con l'originale."
 )
 ANALYSIS_WAITING = (
-    "⏳ Sto ancora analizzando la ricevuta ({seconds} secondi). "
-    "Non ho ancora ricevuto dati: la preparazione può richiedere tempo. "
+    "⏳ Sto leggendo la ricevuta ({seconds} secondi). Non serve reinviarla. "
     "Puoi aprire il menu o l’aiuto mentre aspetti."
 )
 ANALYSIS_PREPARING_IMAGE = (
-    "⏳ Analisi in corso ({seconds} secondi).\n"
-    "Fase 1 di 4: preparo l’immagine per il modello."
+    "⏳ Analisi in corso ({seconds} secondi).\nPreparo la foto."
 )
 ANALYSIS_LOADING_MODEL = (
-    "⏳ Analisi in corso ({seconds} secondi).\n"
-    "Fase 2 di 4: preparo la richiesta per Gemini."
+    "⏳ Analisi in corso ({seconds} secondi).\nElaboro la lettura."
 )
 ANALYSIS_READING_IMAGE = (
-    "⏳ Analisi in corso ({seconds} secondi).\n"
-    "Fase 3 di 4: OCR locale in corso per recuperare il testo della ricevuta."
+    "⏳ Analisi in corso ({seconds} secondi).\nLeggo il testo della ricevuta."
 )
 ANALYSIS_RECEIVING = (
-    "⏳ Analisi in corso ({seconds} secondi).\n"
-    "Fase 4 di 4: Gemini sta scrivendo i dati ({characters} caratteri finora). "
-    "Aspetto la risposta completa prima di usarla."
+    "⏳ Analisi in corso ({seconds} secondi).\nCompleto i dati della ricevuta."
 )
-ANALYSIS_FINISHED = "📷 Attesa dell’analisi terminata. Trovi il risultato o le istruzioni nel messaggio successivo."
+ANALYSIS_FINISHED = "✅ Ho terminato la lettura."
 RECEIPT_TRANSFER_FAILED = (
     "⚠️ Non sono riuscito a completare il trasferimento della foto o del PDF "
     "da Telegram. L'analisi non è iniziata e non ho registrato nulla. "
