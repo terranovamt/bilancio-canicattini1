@@ -264,6 +264,10 @@ STATUS_REVIEW = "⚠️ da controllare"
 STATUS_WORKING = "⏳ in corso"
 
 RECEIPT_PROGRESS = "📷 Ricevuto! Lo leggo subito…"
+RECEIPT_ALBUM_QUEUED = (
+    "Ho ricevuto le altre foto. Le elaborerò una alla volta, "
+    "appena avremo completato la ricevuta in corso."
+)
 CORRECTED_COPY_FAILED = (
     "⚠️ Ho conservato la ricevuta originale, ma non sono riuscito a salvare "
     "la copia corretta. L'operazione prosegue con l'originale."

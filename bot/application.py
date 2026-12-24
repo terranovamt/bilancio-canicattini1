@@ -270,6 +270,10 @@ def create_application(
             unsupported_message,
         )
     )
+    application.add_handler(
+        TypeHandler(Update, resume_queued_album_photos),
+        group=2,
+    )
     application.add_error_handler(telegram_error_handler)
     return application
 
@@ -886,10 +890,70 @@ async def receive_receipt(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is not None and user is not None and message.media_group_id is not None:
+        database: Database = context.application.bot_data["database"]
+        active_state = await asyncio.to_thread(
+            database.get_conversation_state, user.id
+        )
+        if active_state is not None:
+            update_data = update.to_dict()
+            message_data = update_data.get("message")
+            if isinstance(message_data, dict):
+                message_data.pop("caption", None)
+                message_data.pop("caption_entities", None)
+            first_in_group = await asyncio.to_thread(
+                database.enqueue_album_photo,
+                user.id,
+                message.media_group_id,
+                update_data,
+            )
+            if first_in_group:
+                await message.reply_text(texts.RECEIPT_ALBUM_QUEUED)
+            return
+
     workflow: ReceiptWorkflow = context.application.bot_data["receipt_workflow"]
     await workflow.receive_receipt(
         update, context, on_pending=lambda: sync_operation_menu(update, context)
     )
+
+
+async def resume_queued_album_photos(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    user = update.effective_user
+    if user is None:
+        return
+    database: Database = context.application.bot_data["database"]
+    if await asyncio.to_thread(database.get_conversation_state, user.id) is not None:
+        return
+
+    workflow: ReceiptWorkflow = context.application.bot_data["receipt_workflow"]
+    while True:
+        queued_photo = await asyncio.to_thread(
+            database.get_next_queued_album_photo, user.id
+        )
+        if queued_photo is None:
+            return
+        queued_update = Update.de_json(queued_photo.update_data, context.bot)
+        if queued_update is None:
+            raise ValueError("Stored album photo update could not be restored")
+        await workflow.receive_receipt(
+            queued_update,
+            context,
+            on_pending=lambda: sync_operation_menu(queued_update, context),
+        )
+        await asyncio.to_thread(
+            database.remove_queued_album_photo,
+            queued_photo.queue_id,
+            user.id,
+        )
+        if await asyncio.to_thread(
+            database.get_conversation_state, user.id
+        ) is not None:
+            return
 
 
 async def receipt_text(
@@ -1443,9 +1507,27 @@ async def telegram_error_handler(
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
     error = context.error
-    if error is not None:
-        logger.error("Unhandled Telegram update error: %s", type(error).__name__)
+    if error is None:
+        return
+    if not isinstance(update, Update) or update.effective_message is None:
+        job = getattr(context, "job", None)
+        if job is not None:
+            logger.error(
+                "Unhandled scheduled job error (%s): %s",
+                job.name,
+                type(error).__name__,
+            )
+        else:
+            logger.error(
+                "Unhandled Telegram error without an incoming message: %s",
+                type(error).__name__,
+            )
+        return
+    logger.error("Unhandled Telegram update error: %s", type(error).__name__)
     settings: Settings = context.application.bot_data["settings"]
+    user = update.effective_user
+    if user is None or not is_authorized_user(user.id, settings.allowed_user_ids):
+        return
     await notify_admin(
         context,
         settings,

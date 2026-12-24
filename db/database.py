@@ -44,6 +44,14 @@ class RetryEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class QueuedAlbumPhoto:
+    queue_id: int
+    telegram_user_id: int
+    media_group_id: str
+    update_data: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
 class VerifiedMovement:
     account_value: str
     account_label: str
@@ -101,6 +109,13 @@ class Database:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS queued_album_photos (
+                    queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    telegram_user_id INTEGER NOT NULL CHECK (telegram_user_id > 0),
+                    media_group_id TEXT NOT NULL,
+                    update_json TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS bot_mode (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                     test_mode INTEGER NOT NULL CHECK (test_mode IN (0, 1))
@@ -110,6 +125,8 @@ class Database:
                     ON retry_queue(next_attempt_at);
                 CREATE INDEX IF NOT EXISTS expenses_user_created_idx
                     ON expenses(telegram_user_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS queued_album_photos_user_idx
+                    ON queued_album_photos(telegram_user_id, queue_id);
 
                 CREATE TABLE IF NOT EXISTS ledger_snapshots (
                     start_year INTEGER PRIMARY KEY,
@@ -645,6 +662,74 @@ class Database:
             )
         return cursor.rowcount > 0
 
+    def enqueue_album_photo(
+        self,
+        telegram_user_id: int,
+        media_group_id: str,
+        update_data: Mapping[str, object],
+    ) -> bool:
+        if telegram_user_id <= 0:
+            raise ValueError("telegram_user_id must be positive")
+        if not media_group_id.strip():
+            raise ValueError("media_group_id must not be empty")
+        update_json = json.dumps(dict(update_data), ensure_ascii=False, sort_keys=True)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            group_exists = connection.execute(
+                """
+                SELECT 1 FROM queued_album_photos
+                WHERE telegram_user_id = ? AND media_group_id = ?
+                LIMIT 1
+                """,
+                (telegram_user_id, media_group_id),
+            ).fetchone() is not None
+            connection.execute(
+                """
+                INSERT INTO queued_album_photos (
+                    telegram_user_id, media_group_id, update_json
+                ) VALUES (?, ?, ?)
+                """,
+                (telegram_user_id, media_group_id, update_json),
+            )
+        return not group_exists
+
+    def get_next_queued_album_photo(
+        self, telegram_user_id: int
+    ) -> QueuedAlbumPhoto | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT queue_id, media_group_id, update_json
+                FROM queued_album_photos
+                WHERE telegram_user_id = ?
+                ORDER BY queue_id
+                LIMIT 1
+                """,
+                (telegram_user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        update_data = json.loads(row["update_json"])
+        if not isinstance(update_data, dict):
+            raise ValueError("Stored album update must be a JSON object")
+        return QueuedAlbumPhoto(
+            row["queue_id"],
+            telegram_user_id,
+            row["media_group_id"],
+            update_data,
+        )
+
+    def remove_queued_album_photo(self, queue_id: int, telegram_user_id: int) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM queued_album_photos
+                WHERE queue_id = ? AND telegram_user_id = ?
+                """,
+                (queue_id, telegram_user_id),
+            )
+        return cursor.rowcount > 0
+
     def transaction_type_usage(
         self,
         account_label: str,
@@ -677,7 +762,7 @@ class Database:
         return usage
 
     def clear_history(self) -> dict[str, int]:
-        """Delete every local expense, retry and conversation state."""
+        """Delete local expenses, retries, conversations and queued album photos."""
         with self._connection() as connection:
             counts = {
                 "expenses": connection.execute(
@@ -689,6 +774,7 @@ class Database:
             }
             connection.execute("DELETE FROM retry_queue")
             connection.execute("DELETE FROM conversation_states")
+            connection.execute("DELETE FROM queued_album_photos")
             connection.execute("DELETE FROM file_hashes")
             connection.execute("DELETE FROM expenses")
         return counts

@@ -34,11 +34,14 @@ from bot.application import (
     preload_portal_options,
     queue_command,
     refresh_options_command,
+    receive_receipt,
     retry_command,
+    resume_queued_album_photos,
     start_command,
     summary_callback,
     summary_command,
     test_bilancio_command,
+    telegram_error_handler,
     update_callback,
     update_command,
     update_progress_job,
@@ -224,6 +227,159 @@ class BotApplicationTests(unittest.IsolatedAsyncioTestCase):
                 await authorize_update(update, context)
 
         self.assertNotIn("99999", "\n".join(captured.output))
+
+    async def test_background_errors_are_logged_without_message_notification(self) -> None:
+        context = self.make_context(settings=make_settings())
+        context.bot = SimpleNamespace(send_message=AsyncMock())
+        context.error = RuntimeError("synthetic")
+
+        with self.assertLogs("bot.application", level="ERROR") as captured:
+            await telegram_error_handler(None, context)
+
+        self.assertIn("RuntimeError", "\n".join(captured.output))
+        self.assertIn("without an incoming message", "\n".join(captured.output))
+        context.bot.send_message.assert_not_awaited()
+
+    async def test_errors_for_authorized_messages_still_notify_admin(self) -> None:
+        from telegram import Update
+
+        update = Update.de_json(
+            {
+                "update_id": 1,
+                "message": {
+                    "message_id": 1,
+                    "date": 0,
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {
+                        "id": 12345,
+                        "is_bot": False,
+                        "first_name": "Test",
+                    },
+                    "text": "test",
+                },
+            },
+            None,
+        )
+        context = self.make_context(settings=make_settings())
+        context.bot = SimpleNamespace(send_message=AsyncMock())
+        context.error = RuntimeError("synthetic")
+
+        with self.assertLogs("bot.application", level="ERROR"):
+            await telegram_error_handler(update, context)
+
+        context.bot.send_message.assert_awaited_once_with(
+            chat_id=12345,
+            text=texts.UNEXPECTED_ERROR,
+        )
+
+    async def test_album_photos_are_queued_once_per_group_while_receipt_is_active(self) -> None:
+        workflow = SimpleNamespace(receive_receipt=AsyncMock())
+        context = self.make_context(settings=make_settings(), receipt_workflow=workflow)
+        database = context.application.bot_data["database"]
+        database.save_conversation_state(12345, "awaiting_receipt_data", {})
+        updates = []
+        for index in range(2):
+            message = SimpleNamespace(
+                media_group_id="album-1",
+                reply_text=AsyncMock(),
+            )
+            update_data = {
+                "update_id": index + 1,
+                "message": {
+                    "message_id": index + 1,
+                    "date": 0,
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {
+                        "id": 12345,
+                        "is_bot": False,
+                        "first_name": "Test",
+                    },
+                    "media_group_id": "album-1",
+                    "photo": [{
+                        "file_id": f"photo-{index}",
+                        "file_unique_id": f"unique-{index}",
+                        "width": 1,
+                        "height": 1,
+                    }],
+                },
+            }
+            updates.append(
+                SimpleNamespace(
+                    effective_user=SimpleNamespace(id=12345),
+                    effective_message=message,
+                    message=message,
+                    to_dict=Mock(return_value=update_data),
+                )
+            )
+
+        for update in updates:
+            await receive_receipt(update, context)
+
+        first = database.get_next_queued_album_photo(12345)
+        self.assertIsNotNone(first)
+        assert first is not None
+        self.assertEqual(first.media_group_id, "album-1")
+        self.assertEqual(first.update_data["message"]["message_id"], 1)
+        updates[0].message.reply_text.assert_awaited_once_with(
+            texts.RECEIPT_ALBUM_QUEUED
+        )
+        updates[1].message.reply_text.assert_not_awaited()
+        workflow.receive_receipt.assert_not_awaited()
+
+    async def test_queued_album_photos_resume_one_at_a_time_after_each_receipt(self) -> None:
+        context = self.make_context()
+        database = context.application.bot_data["database"]
+        processed: list[object] = []
+
+        async def receive(update, context, *, on_pending):
+            processed.append(update.message.message_id)
+            database.save_conversation_state(12345, "awaiting_receipt_data", {})
+
+        queued_updates = []
+        for index in range(2):
+            queued_updates.append(
+                {
+                    "update_id": index + 1,
+                    "message": {
+                        "message_id": index + 1,
+                        "date": 0,
+                        "chat": {"id": 12345, "type": "private"},
+                        "from": {
+                            "id": 12345,
+                            "is_bot": False,
+                            "first_name": "Test",
+                        },
+                        "media_group_id": "album-2",
+                        "photo": [{
+                            "file_id": f"photo-{index}",
+                            "file_unique_id": f"unique-{index}",
+                            "width": 1,
+                            "height": 1,
+                        }],
+                    },
+                }
+            )
+            database.enqueue_album_photo(
+                12345,
+                "album-2",
+                queued_updates[-1],
+            )
+        workflow = SimpleNamespace(receive_receipt=receive)
+        context.application.bot_data["receipt_workflow"] = workflow
+        context.bot = None
+        current_update = SimpleNamespace(effective_user=SimpleNamespace(id=12345))
+
+        await resume_queued_album_photos(current_update, context)
+        self.assertEqual(processed, [1])
+        next_photo = database.get_next_queued_album_photo(12345)
+        self.assertIsNotNone(next_photo)
+        assert next_photo is not None
+        self.assertEqual(next_photo.update_data["message"]["message_id"], 2)
+
+        database.delete_conversation_state(12345)
+        await resume_queued_album_photos(current_update, context)
+        self.assertEqual(processed, [1, 2])
+        self.assertIsNone(database.get_next_queued_album_photo(12345))
 
     async def test_start_message_is_in_italian(self) -> None:
         message = SimpleNamespace(reply_text=AsyncMock())

@@ -8,7 +8,8 @@ from db.database import Database
 class DatabaseTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.database = Database(Path(self.temp_dir.name) / "bot.sqlite3")
+        self.database_path = Path(self.temp_dir.name) / "bot.sqlite3"
+        self.database = Database(self.database_path)
         self.database.initialize()
 
     def tearDown(self) -> None:
@@ -116,6 +117,31 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue(self.database.delete_conversation_state(12345))
         self.assertIsNone(self.database.get_conversation_state(12345))
 
+    def test_album_photo_queue_is_fifo_persistent_and_notifies_once_per_group(self) -> None:
+        first_update = {"update_id": 1, "message": {"message_id": 1}}
+        second_update = {"update_id": 2, "message": {"message_id": 2}}
+        self.assertTrue(
+            self.database.enqueue_album_photo(12345, "album-1", first_update)
+        )
+        self.assertFalse(
+            self.database.enqueue_album_photo(12345, "album-1", second_update)
+        )
+
+        reopened = Database(self.database_path)
+        reopened.initialize()
+        first = reopened.get_next_queued_album_photo(12345)
+        self.assertIsNotNone(first)
+        assert first is not None
+        self.assertEqual(first.update_data, first_update)
+        self.assertTrue(reopened.remove_queued_album_photo(first.queue_id, 12345))
+
+        second = reopened.get_next_queued_album_photo(12345)
+        self.assertIsNotNone(second)
+        assert second is not None
+        self.assertEqual(second.update_data, second_update)
+        self.assertTrue(reopened.remove_queued_album_photo(second.queue_id, 12345))
+        self.assertIsNone(reopened.get_next_queued_album_photo(12345))
+
     def test_recent_expenses_are_scoped_to_user(self) -> None:
         self.create_expense(expense_id="expense-a", sha256="a" * 64, user_id=12345)
         self.create_expense(expense_id="expense-b", sha256="b" * 64, user_id=67890)
@@ -155,12 +181,18 @@ class DatabaseTests(unittest.TestCase):
             error_code="portal_timeout",
         )
         self.database.save_conversation_state(12345, "awaiting", {"expense_id": "expense-1"})
+        self.database.enqueue_album_photo(
+            12345,
+            "album-1",
+            {"update_id": 1, "message": {"message_id": 1}},
+        )
 
         counts = self.database.clear_history()
 
         self.assertEqual(counts, {"expenses": 1, "retries": 1})
         self.assertEqual(self.database.list_recent_expenses(12345), [])
         self.assertIsNone(self.database.get_conversation_state(12345))
+        self.assertIsNone(self.database.get_next_queued_album_photo(12345))
         self.assertFalse(self.database.contains_file_hash("a" * 64))
 
     def test_invalid_expense_status_is_rejected(self) -> None:
