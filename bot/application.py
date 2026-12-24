@@ -906,24 +906,20 @@ async def receive_receipt(
     user = update.effective_user
     if message is not None and user is not None and message.media_group_id is not None:
         database: Database = context.application.bot_data["database"]
-        active_state = await asyncio.to_thread(
-            database.get_conversation_state, user.id
+        update_data = update.to_dict()
+        message_data = update_data.get("message")
+        if isinstance(message_data, dict):
+            message_data.pop("caption", None)
+            message_data.pop("caption_entities", None)
+        first_in_group = await asyncio.to_thread(
+            database.enqueue_album_photo,
+            user.id,
+            message.media_group_id,
+            update_data,
         )
-        if active_state is not None:
-            update_data = update.to_dict()
-            message_data = update_data.get("message")
-            if isinstance(message_data, dict):
-                message_data.pop("caption", None)
-                message_data.pop("caption_entities", None)
-            first_in_group = await asyncio.to_thread(
-                database.enqueue_album_photo,
-                user.id,
-                message.media_group_id,
-                update_data,
-            )
-            if first_in_group:
-                await message.reply_text(texts.RECEIPT_ALBUM_QUEUED)
-            return
+        if first_in_group:
+            await message.reply_text(texts.RECEIPT_ALBUM_QUEUED)
+        return
 
     workflow: ReceiptWorkflow = context.application.bot_data["receipt_workflow"]
     await workflow.receive_receipt(

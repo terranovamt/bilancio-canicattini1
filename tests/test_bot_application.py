@@ -339,6 +339,72 @@ class BotApplicationTests(unittest.IsolatedAsyncioTestCase):
         updates[1].message.reply_text.assert_not_awaited()
         workflow.receive_receipt.assert_not_awaited()
 
+    async def test_album_starts_in_queue_without_reporting_an_active_receipt(self) -> None:
+        workflow = SimpleNamespace(receive_receipt=AsyncMock())
+        context = self.make_context(settings=make_settings(), receipt_workflow=workflow)
+        context.bot = None
+        database = context.application.bot_data["database"]
+        processed = []
+
+        async def receive_queued(photo_update, context, *, on_pending):
+            processed.append(photo_update.message.message_id)
+            database.save_conversation_state(
+                12345, "awaiting_receipt_data", {}
+            )
+
+        context.application.bot_data["receipt_workflow"] = SimpleNamespace(
+            receive_receipt=receive_queued
+        )
+        updates = []
+        for index in range(2):
+            message_id = 11 + index
+            message = SimpleNamespace(
+                media_group_id="album-idle",
+                reply_text=AsyncMock(),
+            )
+            update_data = {
+                "update_id": message_id,
+                "message": {
+                    "message_id": message_id,
+                    "date": 0,
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {
+                        "id": 12345,
+                        "is_bot": False,
+                        "first_name": "Test",
+                    },
+                    "media_group_id": "album-idle",
+                    "photo": [{
+                        "file_id": f"photo-{index}",
+                        "file_unique_id": f"unique-{index}",
+                        "width": 1,
+                        "height": 1,
+                    }],
+                },
+            }
+            updates.append(SimpleNamespace(
+                effective_user=SimpleNamespace(id=12345),
+                effective_message=message,
+                message=message,
+                to_dict=Mock(return_value=update_data),
+            ))
+
+        for update in updates:
+            await receive_receipt(update, context)
+        self.assertEqual(
+            updates[0].message.reply_text.await_args.args[0],
+            texts.RECEIPT_ALBUM_QUEUED,
+        )
+        updates[1].message.reply_text.assert_not_awaited()
+        workflow.receive_receipt.assert_not_awaited()
+
+        await resume_queued_album_photos(updates[0], context)
+        self.assertEqual(processed, [11])
+        database.delete_conversation_state(12345)
+        await resume_queued_album_photos(updates[0], context)
+        self.assertEqual(processed, [11, 12])
+        self.assertIsNone(database.get_next_queued_album_photo(12345))
+
     async def test_queued_album_photos_resume_one_at_a_time_after_each_receipt(self) -> None:
         context = self.make_context()
         database = context.application.bot_data["database"]
