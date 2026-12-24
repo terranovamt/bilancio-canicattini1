@@ -2,6 +2,12 @@
 
 Questa pagina conserva i requisiti e le decisioni utili a chi lavora sul progetto. Non contiene token, password, codici di verifica o ricevute.
 
+## Stato operativo verificato - 24 dicembre 2026
+
+- Sul NAS `bot_mode.test_mode=0` indica modalità REALE e prevale su `DRY_RUN=true` trovato nel `.env`; il valore di riserva è stato corretto a `DRY_RUN=false`. Non risultavano operazioni in coda modalità prova.
+- Le nuove ricevute usano `STORAGE_PATH=/agesci-scontrini`, montato dalla cartella `Scontrini` nell'archivio AGESCI sincronizzato con OneDrive. Il container riceve il gruppo `65536`, uguale al GID del sito. Il vecchio `/scontrini` resta montato e le ricevute già archiviate non vengono spostate.
+- Compose è stato validato con i valori NAS. Il commit `978a858` è installato: `data/update/install` riporta `result=ok` e la revisione installata coincide con quella disponibile. Il deploy ha superato il controllo di salute del container e del database. Non è stato possibile verificare direttamente la scrittura nella cartella dal container: l'accesso Docker via SSH richiede sudo interattivo.
+
 ## Obiettivo
 
 Creare un bot Telegram privato per un piccolo gruppo. Il bot riceve foto o PDF di ricevute, propone i dati estratti, archivia il file sul NAS Synology e registra la spesa nel portale di bilancio AGESCI tramite Playwright. Il portale non ha un'API pubblica; il browser è quindi un'integrazione isolata e sostituibile.
