@@ -99,7 +99,12 @@ class InlineMenuTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def text_update(self, text: str, user_id: int = 12345) -> SimpleNamespace:
-        message = SimpleNamespace(text=text, entities=(), reply_text=AsyncMock())
+        message = SimpleNamespace(
+            text=text,
+            entities=(),
+            media_group_id=None,
+            reply_text=AsyncMock(),
+        )
         return SimpleNamespace(
             message=message, effective_message=message,
             effective_user=SimpleNamespace(id=user_id), callback_query=None,
