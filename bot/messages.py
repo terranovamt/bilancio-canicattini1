@@ -113,7 +113,6 @@ MENU_CANCEL_BUTTON = "✖️ Annulla operazione"
 MENU_HIDE_BUTTON = "⌨️ Nascondi tastiera"
 MENU_HIDDEN = "Tastiera nascosta. Invia /start per mostrarla di nuovo."
 RECEIPT_PREVIEW_INITIAL = "Ricevuta originale: confrontala con i dati del riepilogo prima di confermare."
-RECEIPT_PREVIEW_FINAL = "Ricevuta originale: controlla i dati del riepilogo finale prima di premere «Accetta»."
 RECEIPT_PREVIEW_FAILED = (
     "⚠️ Non riesco a mostrarti la ricevuta qui. Controlla il file che hai inviato "
     "prima di confermare i dati; non ho registrato nulla."

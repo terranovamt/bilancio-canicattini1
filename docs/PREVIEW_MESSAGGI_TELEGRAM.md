@@ -108,14 +108,14 @@ Gli strumenti amministratore mantengono **Indietro**. Usare il menu non cancella
 
 ## B. Inserimento da scontrino
 
-Ai riepiloghi iniziale e finale il bot invia anche l'originale, come messaggio separato nella stessa chat. La foto accompagna i dati; per i PDF si apre il documento allegato. I pulsanti rimangono nel riepilogo testuale. Non viene reinviato ad ogni correzione dello stesso riepilogo e gli inserimenti senza file non hanno allegati.
+Al riepilogo iniziale il bot invia anche l'originale, come messaggio separato nella stessa chat. La foto accompagna i dati; per i PDF si apre il documento allegato. Non viene reinviato al riepilogo finale né ad ogni correzione: l'originale è già nel messaggio precedente. I pulsanti rimangono nel riepilogo testuale e gli inserimenti senza file non hanno allegati.
 
 ```text
 [Foto originale oppure PDF allegato]
-Ricevuta originale: confrontala con i dati del riepilogo prima di confermare.
+Ricevuta originale: confrontala con i dati prima di confermare.
 ```
 
-Al riepilogo finale la didascalia diventa `Ricevuta originale: controlla i dati del riepilogo finale prima di premere «Accetta».` Se l'allegato non arriva:
+Nel riepilogo finale non compare un secondo messaggio con la ricevuta: l'immagine o il PDF resta visibile sopra. Se l'allegato iniziale non arriva:
 
 ```text
 ⚠️ Non riesco a mostrarti la ricevuta qui. Controlla il file che hai inviato prima di confermare i dati; non ho registrato nulla.

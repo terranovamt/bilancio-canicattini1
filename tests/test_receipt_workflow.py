@@ -1781,7 +1781,7 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(portal.requested_dates, [date(2026, 10, 26)])
         self.assertEqual(portal.submitted, [])
 
-    async def test_original_image_is_sent_with_initial_and_final_summary_only_once_per_stage(self) -> None:
+    async def test_original_image_is_sent_once_with_initial_summary_not_final_summary(self) -> None:
         portal = FakeBilancioClient()
         workflow = self._receipt_workflow(portal)
         message, update, context = self.make_photo_update(b"synthetic original image")
@@ -1798,13 +1798,12 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         message.reply_photo.assert_awaited_once()
         for action in ("receipt:confirm", "receipt:choose:0", "receipt:choose:0"):
             query = await self._tap(workflow, update.effective_user, action)
-        query.message.reply_photo.assert_awaited_once()
-        self.assertEqual(query.message.reply_photo.await_args.kwargs["caption"], texts.RECEIPT_PREVIEW_FINAL)
+        query.message.reply_photo.assert_not_awaited()
         _, data = self.database.get_conversation_state(12345)
         payload = self.database.get_expense(expense_id).payload
-        self.assertTrue(payload["receipt_preview_final_sent"])
+        self.assertNotIn("receipt_preview_final_sent", payload)
         await workflow._show_final_summary(12345, payload, data, query)
-        query.message.reply_photo.assert_awaited_once()
+        query.message.reply_photo.assert_not_awaited()
         self.assertEqual(portal.submitted, [])
 
     async def test_pdf_preview_sends_original_document_and_preserves_summary_buttons(self) -> None:

@@ -2275,7 +2275,6 @@ class ReceiptWorkflow:
         notes = data.get("portal_notes")
         data["portal_notes"] = notes if isinstance(notes, str) and notes.strip() else None
         expense_id = str(data["expense_id"])
-        await self._show_receipt_preview(target, user_id, expense_id, payload, stage="final")
         interrupted = data.get("interrupted") is True
         text = prefix + self._final_summary_text(user_id, payload, data)
         if interrupted:
