@@ -390,6 +390,27 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
             connect_timeout=30, read_timeout=120
         )
 
+    async def test_telegram_transfer_retries_transient_get_file_and_download_errors(self) -> None:
+        message, update, context = self.make_photo_update(b"receipt")
+        telegram_file = context.bot.get_file.return_value
+        context.bot.get_file.side_effect = [
+            NetworkError("private detail"),
+            telegram_file,
+        ]
+        telegram_file.download_as_bytearray.side_effect = [
+            NetworkError("private detail"),
+            bytearray(b"receipt"),
+        ]
+
+        with patch("bot.receipt_workflow.asyncio.sleep", new=AsyncMock()) as sleep:
+            await self.workflow.receive_receipt(update, context)
+
+        self.assertEqual(context.bot.get_file.await_count, 2)
+        self.assertEqual(telegram_file.download_as_bytearray.await_count, 2)
+        self.assertEqual(sleep.await_count, 2)
+        self.assertEqual(self.analyzer.received_bytes, b"receipt")
+        self.assertIsNotNone(self.database.get_conversation_state(12345))
+
     async def test_logs_failure_to_notify_transfer_error_without_private_details(self) -> None:
         message, update, context = self.make_photo_update(b"receipt")
         context.bot.get_file.side_effect = TimedOut("private detail")
@@ -398,8 +419,11 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("bot.receipt_workflow", level="WARNING") as logs:
             await self.workflow.receive_receipt(update, context)
 
-        self.assertEqual(len(logs.output), 2)
-        self.assertIn("Could not notify receipt transfer failure", logs.output[1])
+        self.assertEqual(len(logs.output), 4)
+        self.assertIn("Retrying Telegram receipt transfer", logs.output[0])
+        self.assertIn("Retrying Telegram receipt transfer", logs.output[1])
+        self.assertIn("Receipt Telegram transfer failed", logs.output[2])
+        self.assertIn("Could not notify receipt transfer failure", logs.output[3])
         self.assertNotIn("private", "\n".join(logs.output))
         self.assertFalse(hasattr(self.analyzer, "received_bytes"))
 

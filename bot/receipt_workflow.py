@@ -109,11 +109,35 @@ _MANUAL_DEFAULT_DESCRIPTION = texts.MANUAL_DESCRIPTION
 _MANUAL_DEFAULT_AMOUNT = "0.10"
 _TOP_TYPES_COUNT = 6
 _ANALYSIS_PROGRESS_INTERVAL_SECONDS = 30
+_TELEGRAM_TRANSFER_RETRY_DELAYS = (1, 3)
 _NOTES_MAX_LENGTH = 500
 _FORM_KEYS = {"form_chat_id", "form_message_id"}
 _INPUT_FIELDS = ("merchant", "date", "total_amount")
 _DATE_PATTERN = re.compile(r"(\d{1,2})\s*[-/.\s]\s*(\d{1,2})\s*[-/.\s]\s*(\d{4}|\d{2})")
 _ISO_DATE_PATTERN = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
+
+
+async def _retry_telegram_transfer[T](
+    operation: Callable[[], Awaitable[T]],
+    *,
+    stage: str,
+) -> T:
+    attempt = 0
+    while True:
+        try:
+            return await operation()
+        except NetworkError as error:
+            if attempt >= len(_TELEGRAM_TRANSFER_RETRY_DELAYS):
+                raise
+            attempt += 1
+            logger.warning(
+                "Retrying Telegram receipt transfer at %s (%s/%s): %s",
+                stage,
+                attempt,
+                len(_TELEGRAM_TRANSFER_RETRY_DELAYS),
+                type(error).__name__,
+            )
+            await asyncio.sleep(_TELEGRAM_TRANSFER_RETRY_DELAYS[attempt - 1])
 
 
 def parse_italian_date(value: str) -> date:
@@ -283,13 +307,19 @@ class ReceiptWorkflow:
 
         stage = "get_file"
         try:
-            telegram_file = await context.bot.get_file(
-                file_id, connect_timeout=30, read_timeout=120
+            telegram_file = await _retry_telegram_transfer(
+                lambda: context.bot.get_file(
+                    file_id, connect_timeout=30, read_timeout=120
+                ),
+                stage=stage,
             )
             stage = "download"
             file_bytes = bytes(
-                await telegram_file.download_as_bytearray(
-                    connect_timeout=30, read_timeout=120
+                await _retry_telegram_transfer(
+                    lambda: telegram_file.download_as_bytearray(
+                        connect_timeout=30, read_timeout=120
+                    ),
+                    stage=stage,
                 )
             )
             stage = "progress_message"
