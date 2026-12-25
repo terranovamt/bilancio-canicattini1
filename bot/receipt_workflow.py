@@ -24,7 +24,9 @@ from bilancio.client import (
     BilancioClient,
     BilancioClientError,
     PortalExpense,
+    PortalOperationsBlocked,
     PortalOption,
+    PortalRejected,
     TransactionDirection,
     default_unit_for_account,
     scout_year_label,
@@ -117,7 +119,8 @@ _TOP_TYPES_COUNT = 6
 _ANALYSIS_PROGRESS_INTERVAL_SECONDS = 30
 _MAX_CONCURRENT_ANALYSES = 2
 _TELEGRAM_TRANSFER_RETRY_DELAYS = (1, 3)
-_NOTES_MAX_LENGTH = 500
+# Same limit as the note field of the portal form.
+_NOTES_MAX_LENGTH = 150
 _FORM_KEYS = {"form_chat_id", "form_message_id"}
 _INPUT_FIELDS = ("merchant", "date", "total_amount")
 _DATE_PATTERN = re.compile(r"(\d{1,2})\s*[-/.\s]\s*(\d{1,2})\s*[-/.\s]\s*(\d{4}|\d{2})")
@@ -1442,7 +1445,7 @@ class ReceiptWorkflow:
         try:
             content = await asyncio.to_thread(self._pending_store.read, pending_path)
             extension = Path(pending_path).suffix.lower()
-            caption = texts.RECEIPT_PREVIEW_FINAL if stage == "final" else texts.RECEIPT_PREVIEW_INITIAL
+            caption = texts.RECEIPT_PREVIEW_INITIAL
             if extension == ".pdf":
                 await message.reply_document(
                     InputFile(content, filename="ricevuta.pdf"),
@@ -1526,6 +1529,7 @@ class ReceiptWorkflow:
         query: CallbackQuery | Message,
         subject: str,
         state_data: dict[str, object] | None = None,
+        error: BilancioClientError | None = None,
     ) -> None:
         if (
             state_data is not None
@@ -1535,7 +1539,9 @@ class ReceiptWorkflow:
             # A failed read during a final edit keeps the previous complete selection.
             await self._show_final_summary(
                 user_id, payload, state_data, query,
-                prefix=texts.PORTAL_EDIT_READ_FAILED.format(subject=subject),
+                prefix=texts.with_portal_reason(
+                    texts.PORTAL_EDIT_READ_FAILED.format(subject=subject), error
+                ),
             )
             return
         await self._save_state(
@@ -1546,8 +1552,11 @@ class ReceiptWorkflow:
         manual = payload.get("manual_entry") is True
         await self._selection_reply(
             query,
-            (texts.PORTAL_MANUAL_READ_FAILED if manual else texts.PORTAL_READ_FAILED).format(
-                subject=subject
+            texts.with_portal_reason(
+                (texts.PORTAL_MANUAL_READ_FAILED if manual else texts.PORTAL_READ_FAILED).format(
+                    subject=subject
+                ),
+                error,
             ),
             reply_markup=(
                 self._manual_confirmation_keyboard() if manual
@@ -1599,7 +1608,7 @@ class ReceiptWorkflow:
                 error,
             )
             await self._portal_read_failed(
-                user_id, expense_id, payload, query, texts.ACCOUNTS_SUBJECT, data
+                user_id, expense_id, payload, query, texts.ACCOUNTS_SUBJECT, data, error
             )
             return
         if not options:
@@ -1764,7 +1773,7 @@ class ReceiptWorkflow:
                 error,
             )
             await self._portal_read_failed(
-                user_id, expense_id, payload, query, texts.TYPES_SUBJECT, state_data
+                user_id, expense_id, payload, query, texts.TYPES_SUBJECT, state_data, error
             )
             return
         if not options:
@@ -2113,9 +2122,10 @@ class ReceiptWorkflow:
                     "failed",
                 )
                 await self._clear_state(user_id)
-                await send(
-                    texts.MANUAL_FAILED.format(details=self._operation_details(payload, state_data))
-                )
+                await send(texts.with_portal_reason(
+                    texts.MANUAL_FAILED.format(details=self._operation_details(payload, state_data)),
+                    error,
+                ))
                 await self._notify_admin(
                     context,
                     texts.DIAGNOSTIC_DETAILS.format(path=debug_path),
@@ -2162,14 +2172,13 @@ class ReceiptWorkflow:
                         self._pending_store.delete,
                         pending_path,
                     )
-                await send(
-                    texts.SUBMISSION_QUEUED
-                )
+                refused = isinstance(error, (PortalRejected, PortalOperationsBlocked))
+                await send(texts.with_portal_reason(
+                    texts.SUBMISSION_REFUSED if refused else texts.SUBMISSION_QUEUED, error
+                ))
             else:
                 await self._clear_state(user_id)
-                await send(
-                    texts.SUBMISSION_FAILED
-                )
+                await send(texts.with_portal_reason(texts.SUBMISSION_FAILED, error))
             return
 
         await asyncio.to_thread(

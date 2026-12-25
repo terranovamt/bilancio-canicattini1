@@ -2,6 +2,12 @@ import ast
 from pathlib import Path
 import unittest
 
+from bilancio.client import (
+    BilancioClientError,
+    PortalLoginRejected,
+    PortalOperationsBlocked,
+    PortalRejected,
+)
 from bot import messages
 from bot.receipt_workflow import ReceiptWorkflow
 
@@ -126,6 +132,19 @@ class TelegramMessagesTests(unittest.TestCase):
         for text in rendered:
             for forbidden in ("NAS", "diagnostica", "modello locale", "C:\\", "/data", "receipt.jpg"):
                 self.assertNotIn(forbidden, text)
+
+    def test_precise_portal_reasons_precede_the_general_message(self) -> None:
+        for error, expected in (
+            (BilancioClientError("internal detail"), "Avviso"),
+            (PortalOperationsBlocked("internal detail"), "l'anno è chiuso"),
+            (PortalRejected("internal detail", reason="Conto  chiuso"), "«Conto chiuso»"),
+            (PortalLoginRejected("internal detail", reason="Dati errati"), "utente e password"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                text = messages.with_portal_reason("Avviso", error)
+                self.assertIn(expected, text)
+                self.assertTrue(text.endswith("Avviso"))
+                self.assertNotIn("internal detail", text)
 
     def test_workflow_modules_reference_only_existing_message_names(self) -> None:
         root = Path(__file__).resolve().parents[1] / "bot"

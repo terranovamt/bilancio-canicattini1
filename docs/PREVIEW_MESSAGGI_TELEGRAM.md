@@ -373,7 +373,7 @@ Unità e categoria del portale non hanno pulsanti: nel percorso attuale non si s
 **Nota**:
 
 ```text
-🗒️ Scrivi la NOTA per il portale (massimo 500 caratteri).
+🗒️ Scrivi la NOTA per il portale (massimo 150 caratteri).
 Nota attuale: Nota esempio
 Dopo l’invio torni al riepilogo: non salvo nulla finché non premi «Accetta».
 ```
@@ -384,10 +384,10 @@ Dopo l’invio torni al riepilogo: non salvo nulla finché non premi «Accetta»
 [Annulla]
 ```
 
-Scritta la nota, compare un nuovo riepilogo finale con la riga `🗒️ Nota esempio`: **non** parte il salvataggio. Una nota oltre 500 caratteri viene rifiutata:
+Scritta la nota, compare un nuovo riepilogo finale con la riga `🗒️ Nota esempio`: **non** parte il salvataggio. Una nota oltre 150 caratteri viene rifiutata:
 
 ```text
-La nota è troppo lunga: scrivila in massimo 500 caratteri.
+La nota è troppo lunga: scrivila in massimo 150 caratteri.
 ```
 
 Se il portale non risponde durante una modifica, il riepilogo finale torna con le scelte precedenti e il prefisso:
@@ -906,7 +906,30 @@ Per le tipologie si usa «le tipologie» al posto di «le casse». Solo all'ammi
 Non riesco a leggere le casse. Dettagli: <cartella> (<file>)
 ```
 
+Se il portale spiega il motivo, il bot lo scrive **prima** del messaggio (vale anche per i punti 28 e 29):
+
+```text
+🔒 Il portale non accetta nuove operazioni per questa cassa nell'anno della data scelta: di solito l'anno è chiuso. Controlla la data.
+```
+
+```text
+💬 Il portale ha risposto: «<messaggio del portale>»
+```
+
+```text
+🔑 Il portale ha rifiutato l'accesso: «<messaggio del portale>»
+L'amministratore deve controllare utente e password del portale.
+```
+
 ### 28 · Registrazione non verificata
+
+Se il portale ha rifiutato la spesa, quindi è certo che non è stata salvata:
+
+```text
+⚠️ La spesa non è stata salvata. L'ho messa in attesa e riproverò io: se il motivo resta lo stesso, avviso l'amministratore.
+```
+
+Se invece l'esito non è sicuro:
 
 ```text
 ⚠️ Non sono sicuro che la spesa sia stata salvata. L'ho messa in attesa e riproverò io: non devi rifare nulla.

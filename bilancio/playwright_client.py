@@ -7,7 +7,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -21,6 +21,8 @@ from playwright.async_api import (
     Locator,
     Page,
     Playwright,
+    Request,
+    Response,
     TimeoutError as PlaywrightTimeoutError,
     async_playwright,
 )
@@ -31,8 +33,11 @@ from bilancio.client import (
     ACCOUNTING_VOICE_OPTIONS,
     LedgerEntry,
     PortalExpense,
+    PortalLoginRejected,
+    PortalOperationsBlocked,
     PortalOption,
     PortalOptionsUnavailable,
+    PortalRejected,
     PortalSubmissionResult,
     TransactionDirection,
     default_unit_for_account,
@@ -43,6 +48,50 @@ logger = logging.getLogger(__name__)
 _MAX_ATTEMPTS = 3
 # Covers a full day so the nightly preload keeps menus fast until the next one.
 _OPTIONS_CACHE_SECONDS = 26 * 60 * 60
+# Page reads have no timeout of their own: without a limit on the whole attempt, one
+# frozen page would keep the portal lock until the bot is restarted.
+_ATTEMPT_TIMEOUT_SECONDS = 180
+_RETRY_BUDGET_SECONDS = 90
+_CLOSE_TIMEOUT_SECONDS = 10
+# Logging in and saving can be slow after the portal has been idle for a while.
+_SERVER_TIMEOUT_SECONDS = 60
+_OPERATIONS_ENABLED_SECONDS = 10
+_EMPTY_LEDGER_SECONDS = 1.0
+_SEARCH_APPLIED_SECONDS = 3.0
+_SILENT_FAILURE_SECONDS = 3.0
+_TYPING_ATTEMPTS = 3
+# Menus are read one after the other: a short-lived session avoids a login for each one.
+_READING_IDLE_SECONDS = 60
+_READING_MAX_AGE_SECONDS = 10 * 60
+_OPTION_MISSING_MS = 2_000
+# Long menus only contain the options near the visible ones. The page redraws them in a
+# short timer after the scroll event, so the final timer always runs after the redraw.
+_SCROLL_OPTIONS_SCRIPT = """async (list) => {
+    let box = list;
+    while (box !== document.body && !(box.scrollHeight > box.clientHeight
+        && /auto|scroll/.test(getComputedStyle(box).overflowY))) box = box.parentElement;
+    if (box === document.body) return false;
+    const before = box.scrollTop;
+    box.scrollTop = before + box.clientHeight / 2;
+    const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+    await frame();
+    await frame();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    return box.scrollTop > before;
+}"""
+
+
+@dataclass(slots=True)
+class _PortalSession:
+    playwright: Playwright
+    browser: Browser
+    context: BrowserContext
+    page: Page
+    opened_at: float
+
+
+async def _is_shown(locator: Locator) -> bool:
+    return await locator.count() > 0 and await locator.first.is_visible()
 
 
 async def _wait_for_visible_locator(locator: Locator, timeout_ms: int) -> bool:
@@ -94,50 +143,32 @@ async def _wait_for_ledger_data(
     page_indicator: Locator,
     rows: Locator,
     timeout_ms: int,
+    empty_notice: Locator | None = None,
 ) -> tuple[int, int, int]:
-    deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
-    if not await _wait_for_visible_locator(page_indicator, timeout_ms):
-        raise PortalOptionsUnavailable("AGESCI ledger pagination did not load")
-
+    """Wait for the table data; an empty table has a notice instead of the page range."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_ms / 1000
+    empty_since: float | None = None
     while True:
-        if await loading_overlay.count() and await loading_overlay.first.is_visible():
-            await asyncio.sleep(0.1)
-        else:
-            page_range = _parse_ledger_page_range(
-                await page_indicator.first.inner_text()
-            )
+        if await _is_shown(loading_overlay):
+            empty_since = None
+        elif await _is_shown(page_indicator):
+            try:
+                text = await page_indicator.first.inner_text(timeout=1000)
+            except PlaywrightTimeoutError:
+                text = ""
+            page_range = _parse_ledger_page_range(text)
             if page_range is not None:
-                first, last, total = page_range
-                expected_rows = max(0, last - first + 1)
-                if await rows.count() >= expected_rows + 2:
+                first, last, _total = page_range
+                if await rows.count() >= max(0, last - first + 1) + 2:
                     return page_range
-            await asyncio.sleep(0.1)
-        if asyncio.get_running_loop().time() >= deadline:
+        elif empty_notice is not None and await _is_shown(empty_notice):
+            # The notice also appears for an instant before the data starts loading.
+            empty_since = empty_since or loop.time()
+            if loop.time() - empty_since >= _EMPTY_LEDGER_SECONDS:
+                return 0, 0, 0
+        if loop.time() >= deadline:
             raise PortalOptionsUnavailable("AGESCI ledger rows did not finish loading")
-
-
-async def _wait_for_stable_ledger_filter(
-    loading_overlay: Locator,
-    rows: Locator,
-    timeout_ms: int,
-) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
-    previous_count = await rows.count()
-    stable_observations = 0
-    while stable_observations < 3:
-        if await loading_overlay.count() and await loading_overlay.first.is_visible():
-            stable_observations = 0
-        else:
-            row_count = await rows.count()
-            if row_count == previous_count:
-                stable_observations += 1
-            else:
-                previous_count = row_count
-                stable_observations = 0
-        if asyncio.get_running_loop().time() >= deadline:
-            raise PortalOptionsUnavailable(
-                "AGESCI ledger search results did not finish updating"
-            )
         await asyncio.sleep(0.1)
 
 
@@ -236,6 +267,7 @@ class PlaywrightBilancioClient:
         debug_path: str | Path,
         browser_channel: str | None = None,
         timeout_ms: int = 20_000,
+        attempt_timeout_seconds: float = _ATTEMPT_TIMEOUT_SECONDS,
         headless: bool = True,
     ) -> None:
         self._username = username
@@ -244,16 +276,21 @@ class PlaywrightBilancioClient:
         self._debug_path = Path(debug_path)
         self._browser_channel = browser_channel
         self._timeout_ms = timeout_ms
+        self._attempt_timeout_seconds = attempt_timeout_seconds
         self._headless = headless
         self._lock = asyncio.Lock()
         self._options_lock = asyncio.Lock()
         self._options_cache: dict[
             tuple[object, ...], tuple[float, tuple[PortalOption, ...]]
         ] = {}
+        self._ledger_response: Response | None = None
         self._visible_playwright: Playwright | None = None
         self._visible_browser: Browser | None = None
         self._visible_context: BrowserContext | None = None
         self._visible_page: Page | None = None
+        self._reading_session: _PortalSession | None = None
+        self._reading_timer: asyncio.TimerHandle | None = None
+        self._reading_close: asyncio.Task[None] | None = None
 
         try:
             loaded = yaml.safe_load(Path(selectors_path).read_text(encoding="utf-8"))
@@ -267,6 +304,7 @@ class PlaywrightBilancioClient:
         if not isinstance(configured_url, str) or not configured_url.strip():
             raise BilancioClientError("AGESCI login URL is missing from selectors")
         self._login_url = base_url.strip() or configured_url
+        self._ledger_request = str(loaded["ledger_request"])
         self._selectors: dict[str, dict[str, object]] = loaded["selectors"]
         self._account_pattern = re.compile(
             str(loaded.get("account_name_pattern", "")),
@@ -299,7 +337,9 @@ class PlaywrightBilancioClient:
             if cached is not None and now - cached[0] < _OPTIONS_CACHE_SECONDS:
                 return cached[1]
             options = tuple(
-                await self._with_page(operation, transaction_date=selected_date)
+                await self._with_page(
+                    operation, transaction_date=selected_date, reuse_session=True
+                )
             )
             self._options_cache[cache_key] = (
                 asyncio.get_running_loop().time(),
@@ -436,6 +476,7 @@ class PlaywrightBilancioClient:
                 ledgers.append(await self._read_account_ledger(page, account))
             return ledgers
 
+        # A page that is already open keeps showing the balances it loaded before.
         return await self._with_page(
             read,
             transaction_date=transaction_date,
@@ -453,6 +494,8 @@ class PlaywrightBilancioClient:
                 "AGESCI requires a transaction type for real submissions"
             )
         unit = expense.unit or default_unit_for_account(expense.account)
+        # Ledger rows are compared with repeated spaces collapsed.
+        expense = replace(expense, description=" ".join(expense.description.split()))
         expense_to_submit = replace(expense, unit=unit)
 
         async def fill_form(page: Page) -> PortalSubmissionResult:
@@ -504,7 +547,7 @@ class PlaywrightBilancioClient:
                     self._select_dropdown(page, "unit", unit, allow_empty=True),
                 )
                 if selected_unit is None:
-                    logger.info("Portal offers no unit; leaving the unit empty")
+                    logger.info("Unit not offered by the portal; leaving it empty")
                     expense_to_submit = replace(expense_to_submit, unit=None)
             if expense.category is not None:
                 await self._run_portal_stage(
@@ -522,6 +565,10 @@ class PlaywrightBilancioClient:
                     unit_left_empty=unit is not None and expense_to_submit.unit is None,
                 )
             await self._locator(page, "save").click()
+            if not await self._wait_for_save(page):
+                # The answer was lost: only the data stored by the portal can tell.
+                await self._close_operation_form(page)
+                await self._open_account_ledger(page, expense.account)
             if not await self._wait_for_matching_expense(page, expense_to_submit):
                 await self._save_diagnostics(page, "submission-verification-failed")
                 raise BilancioClientError(
@@ -558,131 +605,241 @@ class PlaywrightBilancioClient:
         *,
         transaction_date: date | None = None,
         max_attempts: int = _MAX_ATTEMPTS,
+        reuse_session: bool = False,
     ) -> T:
         async with self._lock:
+            loop = asyncio.get_running_loop()
+            started_at = loop.time()
+            attempts = 0
             last_error: Exception | None = None
             last_diagnostic_path: str | None = None
-            for attempt in range(max_attempts):
-                async with self._page_context() as (page, context):
-                    try:
-                        await self._run_portal_stage(
-                            "authenticating with the portal",
-                            self._ensure_authenticated(
-                                page,
-                                context,
-                                transaction_date or date.today(),
-                            ),
+
+            def is_last_attempt() -> bool:
+                return (
+                    attempts >= max_attempts
+                    or loop.time() - started_at >= _RETRY_BUDGET_SECONDS
+                )
+
+            while True:
+                attempts += 1
+                try:
+                    async with asyncio.timeout(self._attempt_timeout_seconds) as limit:
+                        return await self._run_attempt(
+                            operation,
+                            transaction_date or date.today(),
+                            limit=limit,
+                            reuse_session=reuse_session,
+                            is_last_attempt=is_last_attempt,
                         )
-                        return await operation(page)
-                    except PortalOptionsUnavailable as error:
-                        error.diagnostic_path = str(
-                            await self._save_diagnostics(page, "selectors")
-                        )
-                        raise
-                    except ManualPortalLoginRequired as error:
-                        error.diagnostic_path = str(
-                            await self._save_diagnostics(
-                                page,
-                                "manual-login-required",
-                            )
-                        )
-                        raise
-                    except (PlaywrightError, BilancioClientError) as error:
-                        last_error = error
-                        if attempt == max_attempts - 1:
-                            if page.is_closed():
-                                logger.warning(
-                                    "Portal page closed before diagnostics "
-                                    "could be saved"
-                                )
-                            else:
-                                try:
-                                    last_diagnostic_path = str(
-                                        await self._save_diagnostics(
-                                            page,
-                                            "portal-error",
-                                        )
-                                    )
-                                except (PlaywrightError, OSError) as diagnostic_error:
-                                    logger.warning(
-                                        "Could not save portal diagnostics "
-                                        "after failure (%s)",
-                                        type(diagnostic_error).__name__,
-                                    )
-                                if (
-                                    isinstance(error, BilancioClientError)
-                                    and last_diagnostic_path is not None
-                                ):
-                                    error.diagnostic_path = last_diagnostic_path
-                            break
-                await asyncio.sleep(2**attempt)
+                except TimeoutError as error:
+                    logger.error("AGESCI operation stopped: the page did not respond")
+                    last_error = error
+                    break
+                except (
+                    PortalOptionsUnavailable, PortalRejected, ManualPortalLoginRequired
+                ):
+                    raise
+                except (PlaywrightError, BilancioClientError) as error:
+                    last_error = error
+                    last_diagnostic_path = getattr(error, "diagnostic_path", None)
+                if is_last_attempt():
+                    break
+                await asyncio.sleep(2 ** (attempts - 1))
             raise BilancioClientError(
                 "AGESCI portal operation failed after "
-                f"{max_attempts} attempts "
-                f"({type(last_error).__name__ if last_error else 'UnknownError'}"
+                f"{attempts} attempts "
+                f"({type(last_error).__name__}"
                 f"{': ' + str(last_error) if isinstance(last_error, BilancioClientError) else ''})",
                 diagnostic_path=last_diagnostic_path,
             ) from last_error
 
-    @asynccontextmanager
-    async def _page_context(self):
-        if not self._headless:
-            if self._visible_playwright is None:
-                self._visible_playwright = await async_playwright().start()
-            if (
-                self._visible_browser is None
-                or not self._visible_browser.is_connected()
-            ):
-                launch_options: dict[str, object] = {
-                    "headless": False,
-                    "slow_mo": 350,
-                }
-                if self._browser_channel is not None:
-                    launch_options["channel"] = self._browser_channel
-                self._visible_browser = await self._visible_playwright.chromium.launch(
-                    **launch_options
-                )
-                self._visible_context = None
-                self._visible_page = None
-            if self._visible_context is None:
-                state_path = self._session_state_path
-                self._visible_context = await self._visible_browser.new_context(
-                    storage_state=(
-                        str(state_path)
-                        if state_path.is_file()
-                        else None
+    async def _run_attempt[T](
+        self,
+        operation: Callable[[Page], Awaitable[T]],
+        transaction_date: date,
+        *,
+        limit: asyncio.Timeout,
+        reuse_session: bool,
+        is_last_attempt: Callable[[], bool],
+    ) -> T:
+        async with self._page_context(reuse_session=reuse_session) as (page, context):
+            try:
+                try:
+                    await self._run_portal_stage(
+                        "authenticating with the portal",
+                        self._ensure_authenticated(page, context, transaction_date),
                     )
-                )
-                self._visible_context.set_default_timeout(self._timeout_ms)
-            if self._visible_page is None or self._visible_page.is_closed():
-                self._visible_page = await self._visible_context.new_page()
-            yield self._visible_page, self._visible_context
+                    return await operation(page)
+                finally:
+                    # Diagnostics and closing have limits of their own: a slow browser must
+                    # not turn a saved expense into an error, nor be left running.
+                    if not limit.expired():
+                        limit.reschedule(None)
+            except (PlaywrightError, BilancioClientError) as error:
+                if is_last_attempt() or isinstance(
+                    error,
+                    (PortalOptionsUnavailable, PortalRejected, ManualPortalLoginRequired),
+                ):
+                    error.diagnostic_path = await self._diagnostics_for(page, error)
+                raise
+
+    async def _diagnostics_for(self, page: Page, error: Exception) -> str | None:
+        """Save what the page shows, without ever hiding the original error."""
+        if page.is_closed():
+            logger.warning("Portal page closed before diagnostics could be saved")
+            return None
+        if isinstance(error, ManualPortalLoginRequired):
+            reason = "manual-login-required"
+        elif isinstance(error, PortalOptionsUnavailable):
+            reason = "selectors"
+        else:
+            reason = "portal-error"
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT_SECONDS):
+                return str(await self._save_diagnostics(page, reason))
+        except (TimeoutError, PlaywrightError, OSError) as diagnostic_error:
+            logger.warning(
+                "Could not save portal diagnostics after failure (%s)",
+                type(diagnostic_error).__name__,
+            )
+            return None
+
+    @asynccontextmanager
+    async def _page_context(self, *, reuse_session: bool = False):
+        if not self._headless:
+            yield await self._visible_session()
             return
 
-        async with async_playwright() as playwright:
-            launch_options: dict[str, object] = {"headless": True}
-            if self._browser_channel is not None:
-                launch_options["channel"] = self._browser_channel
-            browser: Browser = await playwright.chromium.launch(**launch_options)
-            context: BrowserContext | None = None
-            try:
-                state_path = self._session_state_path
-                context = await browser.new_context(
-                    storage_state=(
-                        str(state_path)
-                        if state_path.is_file()
-                        else None
-                    )
-                )
-                context.set_default_timeout(self._timeout_ms)
-                page = await context.new_page()
-                yield page, context
-            finally:
-                if context is not None:
-                    await context.close()
-                await browser.close()
+        session = self._take_reading_session()
+        if session is not None and not (
+            reuse_session
+            and session.browser.is_connected()
+            and not session.page.is_closed()
+            and asyncio.get_running_loop().time() - session.opened_at
+            < _READING_MAX_AGE_SECONDS
+        ):
+            await self._close_session(session)
+            session = None
+        if session is None:
+            session = await self._open_session()
+        completed = False
+        try:
+            yield session.page, session.context
+            completed = True
+        finally:
+            # Only a session that completed its reading is in a known state.
+            if completed and reuse_session:
+                self._keep_reading_session(session)
+            else:
+                await self._close_session(session)
+
+    async def _visible_session(self) -> tuple[Page, BrowserContext]:
+        if self._visible_playwright is None:
+            self._visible_playwright = await async_playwright().start()
+        if (
+            self._visible_browser is None
+            or not self._visible_browser.is_connected()
+        ):
+            self._visible_browser = await self._visible_playwright.chromium.launch(
+                **self._launch_options(headless=False, slow_mo=350)
+            )
+            self._visible_context = None
+            self._visible_page = None
+        if self._visible_context is None:
+            self._visible_context = await self._new_context(self._visible_browser)
+        if self._visible_page is None or self._visible_page.is_closed():
+            self._visible_page = await self._new_page(self._visible_context)
+        elif await _is_shown(self._locator(self._visible_page, "save")):
+            # A simulation leaves its form open, so that the user can check it.
+            await self._close_operation_form(self._visible_page)
+        return self._visible_page, self._visible_context
+
+    def _launch_options(self, **options: object) -> dict[str, object]:
+        if self._browser_channel is not None:
+            options["channel"] = self._browser_channel
+        return options
+
+    async def _new_context(self, browser: Browser) -> BrowserContext:
+        state_path = self._session_state_path
+        context = await browser.new_context(
+            storage_state=str(state_path) if state_path.is_file() else None
+        )
+        context.set_default_timeout(self._timeout_ms)
+        return context
+
+    async def _new_page(self, context: BrowserContext) -> Page:
+        page = await context.new_page()
+
+        def record(request: Request, response: Response | None) -> None:
+            if self._ledger_request in request.url:
+                self._ledger_response = response
+
+        page.on("response", lambda response: record(response.request, response))
+        page.on("requestfailed", lambda request: record(request, None))
+        return page
+
+    async def _open_session(self) -> _PortalSession:
+        playwright = await async_playwright().start()
+        browser: Browser | None = None
+        try:
+            browser = await playwright.chromium.launch(
+                **self._launch_options(headless=True)
+            )
+            context = await self._new_context(browser)
+            page = await self._new_page(context)
+        except BaseException:
+            if browser is not None:
+                await self._close_within_limit("browser", browser.close)
+            await self._close_within_limit("driver", playwright.stop)
+            raise
+        return _PortalSession(
+            playwright, browser, context, page, asyncio.get_running_loop().time()
+        )
+
+    async def _close_session(self, session: _PortalSession) -> None:
+        await self._close_within_limit("context", session.context.close)
+        await self._close_within_limit("browser", session.browser.close)
+        await self._close_within_limit("driver", session.playwright.stop)
+
+    @staticmethod
+    async def _close_within_limit(
+        name: str, close: Callable[[], Awaitable[object]]
+    ) -> None:
+        # A frozen page may never confirm: closing must neither block the portal nor turn
+        # a completed operation into a failed one.
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT_SECONDS):
+                await close()
+        except (TimeoutError, PlaywrightError) as error:
+            logger.warning("Could not close the portal %s (%s)", name, type(error).__name__)
+
+    def _take_reading_session(self) -> _PortalSession | None:
+        if self._reading_timer is not None:
+            self._reading_timer.cancel()
+            self._reading_timer = None
+        session, self._reading_session = self._reading_session, None
+        return session
+
+    def _keep_reading_session(self, session: _PortalSession) -> None:
+        self._reading_session = session
+
+        def expire() -> None:
+            self._reading_close = asyncio.create_task(self._close_idle_session(session))
+
+        self._reading_timer = asyncio.get_running_loop().call_later(
+            _READING_IDLE_SECONDS, expire
+        )
+
+    async def _close_idle_session(self, session: _PortalSession) -> None:
+        async with self._lock:
+            if self._reading_session is session:
+                self._take_reading_session()
+                await self._close_session(session)
 
     async def close(self) -> None:
+        session = self._take_reading_session()
+        if session is not None:
+            await self._close_session(session)
         browser = self._visible_browser
         browser_connected = browser is not None and browser.is_connected()
         if self._visible_context is not None and browser_connected:
@@ -785,30 +942,56 @@ class PlaywrightBilancioClient:
             await username.fill(self._username)
             await password.fill(self._password)
             await self._locator(page, "login").click()
-            try:
-                await username.first.wait_for(
-                    state="hidden",
-                    timeout=self._timeout_ms,
-                )
-                await scout_year_switch.first.wait_for(
-                    state="visible",
-                    timeout=self._timeout_ms,
-                )
-            except PlaywrightTimeoutError:
-                raise ManualPortalLoginRequired(
-                    "AGESCI login did not complete; manual verification may be required"
-                ) from None
+            await self._wait_for_login(page, username, scout_year_switch)
 
         await self._select_scout_year(page, scout_year_label(transaction_date))
         await self._select_role(page)
         self._session_state_path.parent.mkdir(parents=True, exist_ok=True)
         await context.storage_state(path=str(self._session_state_path))
 
+    async def _wait_for_login(
+        self,
+        page: Page,
+        username: Locator,
+        scout_year_switch: Locator,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        overlay = self._locator(page, "ledger_loading_overlay")
+        deadline = loop.time() + _SERVER_TIMEOUT_SECONDS
+        idle_since: float | None = None
+        while loop.time() < deadline:
+            if await _is_shown(scout_year_switch) and not await _is_shown(username):
+                return
+            reason = await self._error_notice(page)
+            if reason is not None:
+                raise PortalLoginRejected("AGESCI refused the login", reason=reason)
+            if await _is_shown(username) and not await _is_shown(overlay):
+                idle_since = idle_since or loop.time()
+                if loop.time() - idle_since >= _SILENT_FAILURE_SECONDS:
+                    raise BilancioClientError("AGESCI login failed without a message")
+            else:
+                idle_since = None
+            await asyncio.sleep(0.1)
+        if await _is_shown(username):
+            raise BilancioClientError("AGESCI did not answer the login request")
+        raise ManualPortalLoginRequired(
+            "AGESCI login did not complete; manual verification may be required"
+        )
+
+    async def _error_notice(self, page: Page) -> str | None:
+        """Return the error message that the portal is showing, if any."""
+        notice = self._locator(page, "error_notice")
+        if not await _is_shown(notice):
+            return None
+        return " ".join(" ".join(await notice.all_text_contents()).split())[:200] or None
+
     async def _select_role(self, page: Page) -> None:
         role_switch = self._locator(page, "role_switch")
         if not await role_switch.count() or not await role_switch.first.is_visible():
             return
         await self._require_one(role_switch, "role_switch")
+        if await _is_shown(self._locator(page, "treasurer_role_selected")):
+            return
         if await role_switch.first.get_attribute("aria-expanded") != "true":
             await role_switch.click()
         role_entry = self._locator(page, "role_entry")
@@ -920,14 +1103,33 @@ class PlaywrightBilancioClient:
                 f"AGESCI account link did not become visible: {account.label}"
             )
         await self._require_one(account_link, "account_link")
+        self._ledger_response = None
         await account_link.click()
+        # The accounts page has the same kind of table: reading it before the ledger opens
+        # would look for duplicates in the wrong rows.
+        heading = self._locator(
+            page,
+            "ledger_heading",
+            account_label=account.label.upper(),
+        )
+        if not await _wait_for_visible_locator(heading, self._timeout_ms):
+            raise PortalOptionsUnavailable("AGESCI account ledger did not open")
 
     async def _open_operation_form(
         self,
         page: Page,
         direction: TransactionDirection,
     ) -> None:
-        await self._locator(page, "add_operation").click()
+        add_operation = self._locator(page, "add_operation")
+        # The button stays disabled when the year is closed or the account is read-only.
+        deadline = asyncio.get_running_loop().time() + _OPERATIONS_ENABLED_SECONDS
+        while not await add_operation.is_enabled():
+            if asyncio.get_running_loop().time() >= deadline:
+                raise PortalOperationsBlocked(
+                    "AGESCI accepts no new operations for this account and year"
+                )
+            await asyncio.sleep(0.1)
+        await add_operation.click()
         direction_label = self._direction_label(direction)
         direction_locator = self._locator(
             page,
@@ -992,23 +1194,20 @@ class PlaywrightBilancioClient:
             raise PortalOptionsUnavailable(
                 f"The portal returned no options for {selector_key}"
             )
-        options: list[PortalOption] = []
-        for index in range(await options_locator.count()):
-            option = options_locator.nth(index)
-            if not await option.is_visible():
-                continue
-            label = " ".join((await option.inner_text()).split())
-            if label and not any(existing.label == label for existing in options):
-                options.append(PortalOption(value=label, label=label))
+        labels: dict[str, None] = {}
+        while True:
+            for text in await options_locator.all_inner_texts():
+                label = " ".join(text.split())
+                if label:
+                    labels.setdefault(label)
+            if not await option_list.evaluate(_SCROLL_OPTIONS_SCRIPT):
+                break
+        options = [PortalOption(value=label, label=label) for label in labels]
         if not options:
             raise PortalOptionsUnavailable(
                 f"The portal returned no options for {selector_key}"
             )
-        await locator.click()
-        if not await _wait_for_hidden_locator(option_list, self._timeout_ms):
-            raise PortalOptionsUnavailable(
-                f"The portal option list did not close after reading {selector_key}"
-            )
+        await self._close_dropdown(locator, option_list, selector_key)
         return options
 
     async def _select_dropdown(
@@ -1034,24 +1233,39 @@ class PlaywrightBilancioClient:
                 has_text=re.compile(r"^\s*No results\s*$", re.IGNORECASE)
             ),
         ):
-            await locator.click()
-            if not await _wait_for_hidden_locator(option_list, self._timeout_ms):
-                raise PortalOptionsUnavailable(
-                    f"The empty portal option list did not close: {selector_key}"
-                )
+            await self._close_dropdown(locator, option_list, selector_key)
             return None
         option_locator = option_list.get_by_role(
             option_role,
             name=option.label,
             exact=True,
         )
-        if not await _wait_for_visible_locator(option_locator, self._timeout_ms):
+        await _wait_for_visible_locator(
+            option_list.get_by_role(option_role), self._timeout_ms
+        )
+        while not await _is_shown(option_locator):
+            if not await option_list.evaluate(_SCROLL_OPTIONS_SCRIPT):
+                break
+        if not await _wait_for_visible_locator(option_locator, _OPTION_MISSING_MS):
+            if allow_empty:
+                logger.warning("Portal does not offer the requested %s", selector_key)
+                await self._close_dropdown(locator, option_list, selector_key)
+                return None
             raise PortalOptionsUnavailable(
                 f"The portal option did not become visible: {selector_key}"
             )
         await self._require_one(option_locator, f"{selector_key}_option")
         await option_locator.click()
         return option
+
+    async def _close_dropdown(
+        self, dropdown: Locator, option_list: Locator, selector_key: str
+    ) -> None:
+        await dropdown.click()
+        if not await _wait_for_hidden_locator(option_list, self._timeout_ms):
+            raise PortalOptionsUnavailable(
+                f"The portal option list did not close: {selector_key}"
+            )
 
     async def _option_list_is_empty(
         self,
@@ -1153,26 +1367,69 @@ class PlaywrightBilancioClient:
         expected_value: str | None = None,
         sequential: bool = False,
     ) -> None:
+        expected = expected_value if expected_value is not None else value
         try:
-            if sequential:
-                await locator.click()
-                await locator.press("Control+A")
-                await locator.press_sequentially(value, delay=120)
-            else:
-                await locator.fill(value)
+            # Later checks must not type again a value that is already correct.
+            if await _wait_for_input_value(locator, expected, 0, normalize=normalize):
+                return
+            for _attempt in range(_TYPING_ATTEMPTS if sequential else 1):
+                if sequential:
+                    await self._type_after_focus(locator, value)
+                else:
+                    await locator.fill(value)
+                if await _wait_for_input_value(
+                    locator,
+                    expected,
+                    self._timeout_ms // _TYPING_ATTEMPTS,
+                    normalize=normalize,
+                ):
+                    return
         except PlaywrightError as error:
             raise BilancioClientError(
                 f"AGESCI {field_name} field could not be filled"
             ) from error
-        if not await _wait_for_input_value(
-            locator,
-            expected_value if expected_value is not None else value,
-            self._timeout_ms,
-            normalize=normalize,
-        ):
-            raise BilancioClientError(
-                f"AGESCI {field_name} field did not retain the requested value"
-            )
+        raise BilancioClientError(
+            f"AGESCI {field_name} field did not retain the requested value"
+        )
+
+    @staticmethod
+    async def _type_after_focus(locator: Locator, value: str) -> None:
+        await locator.click()
+        # On focus the amount field reformats itself and moves the caret in a zero-delay
+        # timer. Typing before that timer shuffles the digits: "12.50" becomes "2.50".
+        await locator.evaluate("() => new Promise((resolve) => setTimeout(resolve, 50))")
+        await locator.press("Control+A")
+        await locator.press_sequentially(value, delay=120)
+
+    async def _wait_for_save(self, page: Page) -> bool:
+        """Tell whether the portal confirmed the save, or raise its refusal."""
+        loop = asyncio.get_running_loop()
+        form = self._locator(page, "save")
+        form_error = self._locator(page, "form_error")
+        overlay = self._locator(page, "ledger_loading_overlay")
+        deadline = loop.time() + _SERVER_TIMEOUT_SECONDS
+        idle_since: float | None = None
+        while True:
+            reason = await self._error_notice(page)
+            if reason is not None:
+                raise PortalRejected("AGESCI refused the operation", reason=reason)
+            if not await _is_shown(form):
+                return True
+            if await _is_shown(overlay):
+                idle_since = None
+            else:
+                idle_since = idle_since or loop.time()
+                if loop.time() - idle_since >= _SILENT_FAILURE_SECONDS:
+                    if await _is_shown(form_error):
+                        texts = " ".join(await form_error.all_text_contents())
+                        raise PortalRejected(
+                            "AGESCI did not accept the form",
+                            reason=" ".join(texts.split())[:200],
+                        )
+                    return False
+            if loop.time() >= deadline:
+                raise BilancioClientError("AGESCI did not answer the save request")
+            await asyncio.sleep(0.1)
 
     async def _find_matching_expense(
         self,
@@ -1259,12 +1516,7 @@ class PlaywrightBilancioClient:
         account: PortalOption,
     ) -> AccountLedger:
         rows = self._locator(page, "ledger_rows")
-        first, last, total_rows = await _wait_for_ledger_data(
-            self._locator(page, "ledger_loading_overlay"),
-            self._locator(page, "ledger_page_indicator"),
-            rows,
-            self._timeout_ms,
-        )
+        first, last, total_rows = await self._wait_for_ledger(page)
         headers = [
             _normalize_ledger_header(text)
             for text in await rows.nth(1).get_by_role("columnheader").all_text_contents()
@@ -1342,22 +1594,18 @@ class PlaywrightBilancioClient:
         allow_missing_unit: bool = False,
     ) -> int:
         rows = self._locator(page, "ledger_rows")
-        loading_overlay = self._locator(page, "ledger_loading_overlay")
-        page_indicator = self._locator(page, "ledger_page_indicator")
-        await _wait_for_ledger_data(
-            loading_overlay,
-            page_indicator,
-            rows,
-            self._timeout_ms,
-        )
+        await self._wait_for_ledger(page)
         search = self._locator(page, "ledger_search")
         await self._require_one(search, "ledger_search")
-        await search.fill(expense.description)
-        await _wait_for_stable_ledger_filter(
-            loading_overlay,
-            rows,
-            self._timeout_ms,
-        )
+        # Every row is compared below. The portal may have stored repeated spaces, so only
+        # one word of the description is certain to be found.
+        word = max(expense.description.split(), key=len, default="")
+        await search.fill(word)
+        if not await self._search_finds_rows(page, word):
+            return 0
+        _first, last, total = await self._wait_for_ledger(page)
+        if last < total:
+            await self._show_all_ledger_rows(page)
 
         if not await _wait_for_visible_locator(rows.nth(1), self._timeout_ms):
             raise PortalOptionsUnavailable("AGESCI account ledger rows were not found")
@@ -1405,8 +1653,13 @@ class PlaywrightBilancioClient:
             expected["Categoria"] = expense.category.label
 
         matches = 0
-        for index in range(2, await rows.count()):
-            cells = await rows.nth(index).get_by_role("cell").all_text_contents()
+        # All rows are read at once: a search applied in the meantime would move them, and
+        # reading one at a time could skip the expense.
+        table: list[list[str]] = await rows.evaluate_all(
+            "rows => rows.map((row) => Array.from(row.querySelectorAll('td'),"
+            " (cell) => cell.textContent))"
+        )
+        for cells in table[2:]:
             if len(cells) < len(headers):
                 continue
             values = {
@@ -1429,6 +1682,64 @@ class PlaywrightBilancioClient:
             ):
                 matches += 1
         return matches
+
+    async def _wait_for_ledger(self, page: Page) -> tuple[int, int, int]:
+        first, last, total = await _wait_for_ledger_data(
+            self._locator(page, "ledger_loading_overlay"),
+            self._locator(page, "ledger_page_indicator"),
+            self._locator(page, "ledger_rows"),
+            self._timeout_ms,
+            self._locator(page, "ledger_empty_notice"),
+        )
+        # When the request fails the portal shows an empty table without any message: taking
+        # it for an empty account would save again an expense that is already there.
+        if total == 0 and not await self._ledger_was_received():
+            raise PortalOptionsUnavailable("AGESCI could not load the account ledger")
+        return first, last, total
+
+    async def _ledger_was_received(self) -> bool:
+        response = self._ledger_response
+        try:
+            # An error page or message can also arrive with a successful status.
+            return (
+                response is not None
+                and response.ok
+                and isinstance(await response.json(), list)
+            )
+        except (PlaywrightError, ValueError):
+            return False
+
+    async def _search_finds_rows(self, page: Page, text: str) -> bool:
+        """Wait until the search is applied; return False when it matches no row."""
+        # The portal applies the search after a short pause: the rows read before then
+        # are still the unfiltered ones.
+        data_rows = self._locator(page, "ledger_rows").filter(
+            has=page.get_by_role("cell")
+        )
+        other_rows = data_rows.filter(has_not_text=text)
+        empty_notice = self._locator(page, "ledger_empty_notice")
+        deadline = asyncio.get_running_loop().time() + _SEARCH_APPLIED_SECONDS
+        while asyncio.get_running_loop().time() < deadline:
+            if await _is_shown(empty_notice):
+                return False
+            if await data_rows.count() and not await other_rows.count():
+                break
+            await asyncio.sleep(0.1)
+        # The portal also searches hidden values, so other rows may legitimately remain:
+        # the caller compares every row anyway.
+        return True
+
+    async def _show_all_ledger_rows(self, page: Page) -> None:
+        await self._locator(page, "ledger_rows_per_page").click()
+        await self._locator(page, "ledger_all_rows").click()
+        deadline = asyncio.get_running_loop().time() + self._timeout_ms / 1000
+        while True:
+            _first, last, total = await self._wait_for_ledger(page)
+            if last >= total:
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                raise PortalOptionsUnavailable("AGESCI ledger did not show every row")
+            await asyncio.sleep(0.1)
 
     def _locator(self, page: Page, key: str, **values: str) -> Locator:
         selector = self._selectors.get(key)

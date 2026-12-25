@@ -38,6 +38,22 @@ class PortalOptionsUnavailable(BilancioClientError):
     """Raised when the portal does not expose options for the current form."""
 
 
+class PortalOperationsBlocked(PortalOptionsUnavailable):
+    """Raised when the portal accepts no new operations for an account and year."""
+
+
+class PortalRejected(BilancioClientError):
+    """Raised when the portal refuses an operation; ``reason`` is its own message."""
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class PortalLoginRejected(PortalRejected):
+    """Raised when the portal refuses the configured credentials."""
+
+
 @dataclass(frozen=True, slots=True)
 class PortalOption:
     value: str
@@ -124,6 +140,9 @@ class AccountLedger:
 
 
 class BilancioClient(Protocol):
+    async def close(self) -> None:
+        """Release the browser if it is still open."""
+
     async def clear_options_cache(self) -> None:
         """Invalidate cached portal choices without submitting operations."""
 

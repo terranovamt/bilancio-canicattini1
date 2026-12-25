@@ -12,7 +12,9 @@ from telegram.error import BadRequest, NetworkError, TimedOut
 
 from bilancio.client import (
     BilancioClientError,
+    PortalOperationsBlocked,
     PortalOption,
+    PortalRejected,
     PortalSubmissionResult,
     TransactionDirection,
     default_unit_for_account,
@@ -653,13 +655,17 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(portal.submitted[0][1])
 
     async def test_receipt_outcomes_are_explicit_and_never_expose_diagnostics(self) -> None:
-        for kind in ("saved", "trial", "existing", "unverified", "unsafe_trial"):
+        for kind in ("saved", "trial", "existing", "unverified", "refused", "unsafe_trial"):
             with self.subTest(kind=kind):
                 portal = FakeBilancioClient()
                 if kind == "unverified":
                     portal.create_expense = AsyncMock(side_effect=BilancioClientError(
                         "Internal error", diagnostic_path=str(self.root / "private-debug.html"),
                     ))
+                elif kind == "refused":
+                    portal.create_expense = AsyncMock(
+                        side_effect=PortalRejected("Internal error", reason="Conto chiuso")
+                    )
                 else:
                     portal.create_expense = AsyncMock(return_value=PortalSubmissionResult(
                         verified=True, dry_run=kind == "trial",
@@ -689,6 +695,7 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     "trial": "🧪 Prova riuscita!",
                     "existing": "ℹ️ Questa spesa era già nel portale",
                     "unverified": "⚠️ Non sono sicuro",
+                    "refused": "💬 Il portale ha risposto: «Conto chiuso»\n\n⚠️ La spesa non è stata salvata",
                     "unsafe_trial": "⚠️ Il portale non ha confermato",
                 }[kind]
                 self.assertTrue(text.startswith(expected), text)
@@ -1439,6 +1446,34 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.database.get_conversation_state(user.id)[0], "awaiting_transaction_type"
         )
+
+    async def test_closed_year_explains_the_reason_and_allows_changing_the_date(self) -> None:
+        portal = FakeBilancioClient()
+        portal.list_transaction_types = AsyncMock(
+            side_effect=PortalOperationsBlocked("Closed year")
+        )
+        workflow = ReceiptWorkflow(
+            settings=make_settings(),
+            database=self.database,
+            analyzer=self.analyzer,
+            pending_store=PendingReceiptStore(self.root / "pending"),
+            archive=FileArchive(self.root / "archive"),
+            bilancio_client=portal,
+        )
+        _, update, context = self.make_photo_update(b"closed-year")
+        context.bot.send_message = AsyncMock()
+        await workflow.receive_receipt(update, context)
+        user = SimpleNamespace(id=12345)
+        for data in ("receipt:confirm", "receipt:choose:0"):
+            query = await self._tap(workflow, user, data, context)
+        shown = query.edit_message_text.await_args
+        self.assertTrue(shown.args[0].startswith(texts.PORTAL_BLOCKED_REASON))
+        buttons = [
+            button.callback_data
+            for row in shown.kwargs["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        self.assertIn("receipt:edit:date", buttons)
 
     async def test_receipt_type_read_failure_keeps_receipt_for_retry(self) -> None:
         portal = FakeBilancioClient()

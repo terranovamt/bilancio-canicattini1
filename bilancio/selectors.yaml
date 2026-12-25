@@ -1,5 +1,7 @@
 login_url: https://bilancio.agesci.it/login
 account_name_pattern: '^(?:Cassa|Conto)\b'
+# Observed in the public interface code of the portal: the request that loads the ledger rows.
+ledger_request: /api/vocecassa/listbyparams
 
 selectors:
   cookie_accept:
@@ -97,3 +99,20 @@ selectors:
   ledger_search:
     placeholder: Cerca
     exact: true
+  # Observed in the public interface code of the portal (Quasar 2.12, Italian labels).
+  ledger_heading:
+    role: heading
+    name_template: 'PRIMA NOTA - {account_label}'
+    exact: true
+  ledger_empty_notice:
+    selector: '.q-table__bottom--nodata'
+  ledger_rows_per_page:
+    selector: '.q-table__bottom .q-table__select'
+  ledger_all_rows:
+    role: option
+    name: Tutte
+    exact: true
+  error_notice:
+    selector: '.q-notification.bg-negative .q-notification__message'
+  form_error:
+    selector: '.q-dialog .q-field--error .q-field__messages'

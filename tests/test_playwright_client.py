@@ -129,8 +129,12 @@ class FakeDelayedInputLocator:
 
 
 class FakeClickLocator:
-    def __init__(self) -> None:
+    def __init__(self, *, enabled: bool = True) -> None:
         self.click_count = 0
+        self.enabled = enabled
+
+    async def is_enabled(self) -> bool:
+        return self.enabled
 
     async def click(self) -> None:
         self.click_count += 1
@@ -169,19 +173,8 @@ class FakeDirectionLocator:
         return self.checked
 
 
-class FakeDropdownOption:
-    def __init__(self, label: str) -> None:
-        self.label = label
-
-    async def is_visible(self) -> bool:
-        return True
-
-    async def inner_text(self) -> str:
-        return self.label
-
-
 class FakeDropdownOptionList:
-    def __init__(self, options: list[FakeDropdownOption]) -> None:
+    def __init__(self, options: list[str]) -> None:
         self.options = options
         self.visible = False
 
@@ -199,8 +192,11 @@ class FakeDropdownOptionList:
     async def count(self) -> int:
         return len(self.options)
 
-    def nth(self, index: int) -> FakeDropdownOption:
-        return self.options[index]
+    async def all_inner_texts(self) -> list[str]:
+        return self.options
+
+    async def evaluate(self, _script: str) -> bool:
+        return False
 
 
 class FakeDropdownLocator:
@@ -423,6 +419,7 @@ class PlaywrightBilancioClientTests(unittest.IsolatedAsyncioTestCase):
                         client._fill_form = AsyncMock()
                         client._select_accounting_voice = AsyncMock()
                         client._select_dropdown = AsyncMock()
+                        client._wait_for_save = AsyncMock(return_value=True)
                         client._wait_for_matching_expense = AsyncMock(return_value=verified)
                         client._save_diagnostics = AsyncMock()
                         save = Mock()
@@ -468,6 +465,7 @@ class PlaywrightBilancioClientTests(unittest.IsolatedAsyncioTestCase):
             client._fill_form = AsyncMock()
             client._select_accounting_voice = AsyncMock()
             client._select_dropdown = AsyncMock(side_effect=select_dropdown)
+            client._wait_for_save = AsyncMock(return_value=True)
             client._wait_for_matching_expense = AsyncMock(return_value=True)
             save = Mock(click=AsyncMock())
             client._locator = Mock(return_value=save)
@@ -683,7 +681,7 @@ class PlaywrightBilancioClientTests(unittest.IsolatedAsyncioTestCase):
             )
 
             @asynccontextmanager
-            async def page_context():
+            async def page_context(**_kwargs):
                 yield page, object()
 
             client._page_context = page_context
@@ -701,6 +699,26 @@ class PlaywrightBilancioClientTests(unittest.IsolatedAsyncioTestCase):
                 str(raised.exception),
             )
             page.content.assert_not_awaited()
+
+    async def test_slow_closing_does_not_turn_a_saved_expense_into_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = self.make_client(Path(directory))
+            client._attempt_timeout_seconds = 0.05
+            client._ensure_authenticated = AsyncMock()
+            closed: list[bool] = []
+
+            @asynccontextmanager
+            async def page_context(**_kwargs):
+                yield Mock(), object()
+                await asyncio.sleep(0.2)
+                closed.append(True)
+
+            client._page_context = page_context
+
+            result = await client._with_page(AsyncMock(return_value="saved"), max_attempts=1)
+
+            self.assertEqual(result, "saved")
+            self.assertEqual(closed, [True])
 
     async def test_reports_the_stage_when_playwright_times_out(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -873,9 +891,7 @@ class PlaywrightBilancioClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_closes_dropdown_after_reading_options(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             client = self.make_client(Path(directory))
-            option_list = FakeDropdownOptionList(
-                [FakeDropdownOption("A.2 Oneri e servizi bancari")]
-            )
+            option_list = FakeDropdownOptionList(["A.2 Oneri e servizi bancari"])
             dropdown = FakeDropdownLocator(option_list)
             client._dropdown_locator = Mock(return_value=dropdown)
 

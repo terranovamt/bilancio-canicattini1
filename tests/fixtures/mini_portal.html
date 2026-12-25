@@ -1,0 +1,103 @@
+<!doctype html>
+<!-- Minimal stand-in for the AGESCI portal, with invented data. It reproduces only the
+     timing that broke the automation: lazy pages, delayed search, ten rows per page,
+     no page range on empty tables, loading errors without a message, balances read only when
+     the page opens, long menus drawn only in part, caret moved after focus, notices and
+     frozen pages. -->
+<html lang="it">
+<meta charset="utf-8">
+<title>Mini portale di prova</title>
+<style>[hidden]{display:none!important} .q-dialog{position:fixed;inset:0;background:#fff;overflow:auto} table{border-collapse:collapse} td,th{border:1px solid #999}</style>
+<main id="app"></main><div id="notices"></div>
+<script>
+const app = document.getElementById('app');
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const request = async (path, body) => (await fetch(path, body && { method: 'POST', body: JSON.stringify(body) })).json();
+const stored = async () => { const rows = await request('/api/vocecassa/listbyparams').catch(() => []); return Array.isArray(rows) ? rows : []; };
+const euro = (value) => `${Number(value || 0).toFixed(2).replace('.', ',')} €`;
+const notice = (text) => { document.getElementById('notices').innerHTML = `<div class="q-notification bg-negative" role="alert"><div class="q-notification__message">${text}</div></div>`; };
+
+function login() {
+  app.innerHTML = '<input aria-label="Username"><input aria-label="Password" type="password"><button>Entra</button>';
+  app.querySelector('button').onclick = async () => {
+    const settings = await request('/settings');
+    if (app.querySelector('[type=password]').value !== 'segreta') return notice('Credenziali errate');
+    document.body.insertAdjacentHTML('afterbegin', '<header><button aria-label=\'Espandi "26-27"\'>26-27</button><button id="role" aria-label=\'Espandi "Capo unità - PROVA"\'>Ruolo</button><ul hidden><li>Capo unità - PROVA</li><li>Tesoriere di gruppo - PROVA</li></ul> <a href="#">Prima Nota</a></header>');
+    app.innerHTML = '';
+    const role = document.getElementById('role'), roles = document.querySelector('header ul');
+    role.onclick = () => { roles.hidden = false; };
+    roles.onclick = (event) => { role.setAttribute('aria-label', `Espandi "${event.target.textContent}"`); roles.hidden = true; };
+    document.querySelector('header a').onclick = (event) => { event.preventDefault(); accounts(); };
+    if (settings.frozen) setTimeout(() => { for (;;); }, 50);
+  };
+}
+
+function table(title, headers, rows, extra = '') {
+  let size = 10, filter = '', timer;
+  app.innerHTML = `<h6>${title}</h6>${extra}<input placeholder="Cerca"><table></table><div></div>`;
+  const view = app.querySelector('table'), bottom = view.nextElementSibling;
+  const draw = () => {
+    const found = rows.filter((row) => row.join(' ').toLowerCase().includes(filter.toLowerCase()));
+    const shown = size ? found.slice(0, size) : found;
+    view.innerHTML = [headers.map(() => ''), headers].map((row) => `<tr>${row.map((cell) => `<th>${cell}</th>`).join('')}</tr>`).join('')
+      + shown.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('');
+    if (!found.length) { bottom.className = 'q-table__bottom--nodata'; bottom.textContent = 'Nessun dato disponibile'; return; }
+    bottom.className = 'q-table__bottom';
+    bottom.innerHTML = `<button class="q-table__select">${size || 'Tutte'}</button><div role="listbox" hidden><div role="option">10</div><div role="option">Tutte</div></div> <span>1-${shown.length} di ${found.length}</span>`;
+    bottom.querySelector('button').onclick = () => { bottom.querySelector('[role=listbox]').hidden = false; };
+    bottom.querySelectorAll('[role=option]').forEach((option) => { option.onclick = () => { size = option.textContent === 'Tutte' ? 0 : 10; draw(); }; });
+  };
+  app.querySelector('[placeholder]').oninput = (event) => { clearTimeout(timer); timer = setTimeout(() => { filter = event.target.value; draw(); }, 300); };
+  draw();
+  return (updated) => { rows = updated; draw(); };
+}
+
+let opened;
+async function accounts() {
+  if (opened === 'accounts') return;
+  opened = 'accounts';
+  const entries = await stored();
+  table('PRIMA NOTA', ['Conto', 'Saldo Iniziale', 'Entrate', 'Uscite', 'Saldo'], ['Cassa LC', 'Cassa EG'].map((account) => {
+    const spent = entries.filter((entry) => entry.account === account).reduce((sum, entry) => sum + Number(entry.amount), 0);
+    return [`<a href="#">${account}</a>`, euro(0), euro(0), euro(spent), euro(-spent)];
+  }));
+  app.querySelectorAll('td a').forEach((link) => { link.onclick = async (event) => { event.preventDefault(); await wait(200); ledger(link.textContent); }; });
+}
+
+async function ledger(account) {
+  opened = 'ledger';
+  const { closed, refusal, types = 1 } = await request('/settings');
+  const headers = ['Data Operazione', 'Unità', 'Descrizione Operazione', 'Importo Entrata', 'Tipologia Entrata', 'Importo Uscita', 'Tipologia Uscita', 'Saldo', 'Categoria'];
+  const rows = async () => (await stored()).filter((entry) => entry.account === account)
+    .map((entry) => [entry.date, entry.unit, entry.description, euro(0), '', euro(entry.amount), entry.type, '', '']);
+  const redraw = table(`PRIMA NOTA - ${account.toUpperCase()}`, headers, await rows(), `<button id="add" ${closed ? 'disabled' : ''}>aggiungi operazione</button>`);
+  app.querySelector('#add').onclick = () => {
+    const list = (label, id) => `<div role="combobox" tabindex="0" aria-label="${label}" aria-controls="${id}">${label}</div><div role="listbox" id="${id}" style="height:90px;overflow:auto" hidden></div>`;
+    app.insertAdjacentHTML('beforeend', `<div class="q-dialog" role="dialog"><input aria-label="Data Operazione"><label><input type="radio" name="d" checked>Entrata</label><label><input type="radio" name="d">Uscita</label>
+      <input aria-label="Descrizione"><label><input type="radio" name="v" checked>Voci Scout</label><input aria-label="Importo Uscita">${list('Tipologia Uscita', 'types')}${list('Unità', 'units')}<textarea aria-label="Note"></textarea><button>Salva</button></div>`);
+    const dialog = app.querySelector('.q-dialog'), field = (label) => dialog.querySelector(`[aria-label="${label}"]`), chosen = {};
+    document.onkeydown = (event) => { if (event.key === 'Escape') dialog.remove(); };
+    field('Importo Uscita').onfocus = (event) => setTimeout(() => event.target.setSelectionRange(0, 0), 40);
+    const choices = { types: Array.from({ length: types }, (_, index) => `A.${index + 1} Materiale`), units: ['Gruppo G1'] };
+    dialog.querySelectorAll('[role=combobox]').forEach((box) => {
+      const id = box.getAttribute('aria-controls'), options = document.getElementById(id);
+      const gap = (rows) => `<div style="height:${rows * 30}px"></div>`;
+      const draw = () => {
+        const start = Math.max(0, Math.floor(options.scrollTop / 30) - 3), shown = choices[id].slice(start, start + 9);
+        options.innerHTML = gap(start) + shown.map((label) => `<div role="option" style="height:30px">${label}</div>`).join('') + gap(choices[id].length - start - shown.length);
+      };
+      let timer;
+      options.onscroll = () => { clearTimeout(timer); timer = setTimeout(draw, 35); };
+      box.onclick = () => { options.hidden = !options.hidden; draw(); };
+      options.onclick = (event) => { chosen[box.getAttribute('aria-label')] = event.target.textContent; options.hidden = true; };
+    });
+    dialog.querySelector('button').onclick = async () => {
+      if (refusal) return notice(refusal);
+      await request('/api/vocecassa/save', { account, date: field('Data Operazione').value, description: field('Descrizione').value, amount: field('Importo Uscita').value, type: chosen['Tipologia Uscita'], unit: chosen['Unità'] ? 'G1' : '' });
+      redraw(await rows()); dialog.remove();
+    };
+  };
+}
+login();
+</script>
+</html>

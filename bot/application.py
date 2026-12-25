@@ -222,6 +222,9 @@ async def _on_startup(application: Application) -> None:
 
 async def _on_stop(application: Application) -> None:
     await application.bot_data["receipt_queue"].shutdown()
+    client: BilancioClient | None = application.bot_data["bilancio_client"]
+    if client is not None:
+        await client.close()
 
 
 def _ipv4_telegram_request() -> HTTPXRequest:
@@ -1487,7 +1490,8 @@ async def test_bilancio_command(
         logger.error("AGESCI health check failed: %s", type(error).__name__)
         debug_path = Path(settings.data_path) / "debug"
         await message.reply_text(
-            texts.HEALTH_FAILED.format(folder=debug_path), reply_markup=_navigation_keyboard(admin=True)
+            texts.with_portal_reason(texts.HEALTH_FAILED.format(folder=debug_path), error),
+            reply_markup=_navigation_keyboard(admin=True),
         )
         return
     await message.reply_text(

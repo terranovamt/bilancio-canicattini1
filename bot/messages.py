@@ -7,6 +7,8 @@ from decimal import Decimal
 from typing import Mapping
 from zoneinfo import ZoneInfo
 
+from bilancio.client import PortalLoginRejected, PortalOperationsBlocked, PortalRejected
+
 GEMINI_NOTICES = {
     "using_model": "Gemini · provo {model}.",
     "quota_warning": "{model}: raggiunta la soglia di avviso delle richieste contate dal bot.",
@@ -566,6 +568,15 @@ PORTAL_UNAVAILABLE_RECEIPT = (
     "Il collegamento al portale non è ancora attivo. "
     "Non ho salvato nulla: lo scontrino resta in attesa."
 )
+PORTAL_BLOCKED_REASON = (
+    "🔒 Il portale non accetta nuove operazioni per questa cassa nell'anno della data "
+    "scelta: di solito l'anno è chiuso. Controlla la data."
+)
+PORTAL_REJECTED_REASON = "💬 Il portale ha risposto: «{reason}»"
+PORTAL_LOGIN_REJECTED_REASON = (
+    "🔑 Il portale ha rifiutato l'accesso: «{reason}»\n"
+    "L'amministratore deve controllare utente e password del portale."
+)
 PORTAL_READ_FAILED = "Non riesco a leggere {subject} dal portale adesso. Non ho salvato nulla e i dati dello scontrino restano qui: premi «Conferma» per riprovare oppure Annulla."
 PORTAL_EDIT_READ_FAILED = (
     "⚠️ Non riesco a leggere {subject} dal portale adesso: ho lasciato i dati come prima.\n\n"
@@ -579,6 +590,10 @@ ADMIN_UNVERIFIED = "⚠️ Registrazione non verificata. Controlla {folder} e «
 SUBMISSION_QUEUED = (
     "⚠️ Non sono sicuro che la spesa sia stata salvata. L'ho messa in attesa "
     "e riproverò io: non devi rifare nulla."
+)
+SUBMISSION_REFUSED = (
+    "⚠️ La spesa non è stata salvata. L'ho messa in attesa e riproverò io: "
+    "se il motivo resta lo stesso, avviso l'amministratore."
 )
 SUBMISSION_FAILED = (
     "⚠️ Non sono riuscito a completare l'operazione. Lo scontrino è al sicuro: "
@@ -673,6 +688,19 @@ EXPENSE_LABEL = "uscita"
 
 def safe_text(value: object, limit: int = 200) -> str:
     return " ".join(str(value).split())[:limit] if value is not None else ""
+
+
+def with_portal_reason(text: str, error: Exception | None) -> str:
+    """Put before the text the precise reason given by the portal, when there is one."""
+    if isinstance(error, PortalOperationsBlocked):
+        reason = PORTAL_BLOCKED_REASON
+    elif isinstance(error, PortalLoginRejected):
+        reason = PORTAL_LOGIN_REJECTED_REASON.format(reason=safe_text(error.reason))
+    elif isinstance(error, PortalRejected):
+        reason = PORTAL_REJECTED_REASON.format(reason=safe_text(error.reason))
+    else:
+        return text
+    return f"{reason}\n\n{text}"
 
 
 def account_text(value: object, limit: int = 200) -> str:

@@ -109,7 +109,7 @@ Per un'entrata senza ricevuta, qualunque utente autorizzato può premere **💰 
 2. Scrivi la **data**, giorno-mese-anno: valgono `29-10-2026`, `29/10/2026`, `29.10.26`, `2 3 26` o `2-3-26` (anno `26` = `2026`). Resta accettato anche il formato ISO.
 3. Scrivi l'**importo**, ad esempio `12,50`. Un dato non valido viene richiesto di nuovo, senza cancellare alcuna risposta.
 4. Scegli cassa e tipologia: la direzione è già Entrata.
-5. Nel **riepilogo finale** premi **✅ Accetta** per salvare, oppure **✏️ Modifica** per cambiare data, importo, descrizione, cassa, tipologia o **nota** (massimo 500 caratteri, scritta come testo). Ogni modifica torna al riepilogo finale e non salva nulla finché non premi «Accetta». Per una prova senza salvataggio attiva prima **Modalità PROVA** da Amministrazione.
+5. Nel **riepilogo finale** premi **✅ Accetta** per salvare, oppure **✏️ Modifica** per cambiare data, importo, descrizione, cassa, tipologia o **nota** (massimo 150 caratteri, come nel portale, scritta come testo). Ogni modifica torna al riepilogo finale e non salva nulla finché non premi «Accetta». Per una prova senza salvataggio attiva prima **Modalità PROVA** da Amministrazione.
 6. **Quello stesso messaggio** su cui premi «Accetta» mostra «Sto inserendo…» mantenendo il riepilogo, poi l'esito e i dati; i pulsanti spariscono.
 
 Per inserire a mano un'entrata **o un'uscita senza ricevuta**, l'amministratore può aprire **⚙️ Amministrazione** e premere **✍️ Inserisci a mano** (oppure scrivere `/manual`):
@@ -298,6 +298,8 @@ python -m compileall -q bot bilancio db storage vision tests
 ```
 
 Queste verifiche non accedono al portale AGESCI e non contattano Telegram.
+
+`test_portal_browser.py` usa un browser vero su una piccola pagina locale che imita i tempi del portale. Se il browser manca, il test viene saltato: installalo con `python -m playwright install chromium`, oppure imposta `PLAYWRIGHT_BROWSER_CHANNEL=chrome` per usare Chrome.
 
 Per verificare solo snapshot, report e integrazioni relative, con l'ambiente virtuale locale e senza avviare il bot:
 

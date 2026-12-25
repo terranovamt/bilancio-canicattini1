@@ -177,14 +177,17 @@ class ExpenseRetryService:
                 await self._notify_user(
                     bot,
                     stored.telegram_user_id,
-                    texts.RETRY_EXHAUSTED.format(
-                        description=texts.safe_text(stored.payload.get("merchant")),
-                        amount=texts.amount_text(stored.payload),
+                    texts.with_portal_reason(
+                        texts.RETRY_EXHAUSTED.format(
+                            description=texts.safe_text(stored.payload.get("merchant")),
+                            amount=texts.amount_text(stored.payload),
+                        ),
+                        error,
                     ),
                 )
                 await self._notify_admin(
                     bot,
-                    texts.ADMIN_RETRY_EXHAUSTED,
+                    texts.with_portal_reason(texts.ADMIN_RETRY_EXHAUSTED, error),
                 )
                 return "failed"
 
