@@ -2,11 +2,23 @@ from __future__ import annotations
 
 from datetime import date as Date
 from decimal import Decimal
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
+
+from bilancio.limits import check_amount, shorten_description
 
 LOW_CONFIDENCE_THRESHOLD = 0.7
 REQUIRED_RECEIPT_FIELDS = ("date", "merchant", "total_amount")
+Merchant = Annotated[str, AfterValidator(shorten_description)]
+Amount = Annotated[Decimal, AfterValidator(check_amount)]
 
 
 class ReceiptParseError(ValueError):
@@ -40,8 +52,8 @@ class ReceiptData(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     date: Date | None = None
-    merchant: str | None = None
-    total_amount: Decimal | None = Field(default=None, gt=0)
+    merchant: Merchant | None = None
+    total_amount: Amount | None = None
     currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     vat: list[VatBreakdown] = Field(default_factory=list)
     payment_method: str | None = None
@@ -82,8 +94,8 @@ class ReceiptAnalysis(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     date: Date | None = None
-    merchant: str | None = None
-    total_amount: Decimal | None = Field(default=None, gt=0)
+    merchant: Merchant | None = None
+    total_amount: Amount | None = None
     confidence: float = Field(ge=0, le=1)
 
 

@@ -4,6 +4,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 
 
 class ConfigurationError(ValueError):
@@ -63,6 +64,18 @@ def _parse_boolean(value: str, name: str, default: bool) -> bool:
     if normalized in {"0", "false", "no", "off"}:
         return False
     raise ConfigurationError(f"Setting {name} must be true or false")
+
+
+def max_amount_eur(environ: Mapping[str, str] | None = None) -> Decimal:
+    """Return the highest amount accepted for one operation."""
+    value = _optional_text(os.environ if environ is None else environ, "MAX_AMOUNT_EUR")
+    try:
+        maximum = Decimal(value or "10000")
+    except InvalidOperation:
+        maximum = Decimal("NaN")
+    if not maximum.is_finite() or maximum < Decimal("0.01"):
+        raise ConfigurationError("Setting MAX_AMOUNT_EUR must be a positive amount")
+    return maximum
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +165,8 @@ class Settings:
         warn_percent = _positive_integer(source.get("GEMINI_QUOTA_WARN_PERCENT", "80"), "GEMINI_QUOTA_WARN_PERCENT")
         if warn_percent > 100:
             raise ConfigurationError("GEMINI_QUOTA_WARN_PERCENT must not exceed 100")
+        # Read again at every check: here a wrong value only has to stop the start.
+        max_amount_eur(source)
 
         return cls(
             bot_token=bot_token,

@@ -254,7 +254,7 @@ Come si chiama il negozio?
 Qual è l'importo giusto? (es. 12,50)
 ```
 
-Dopo il nuovo valore il bot torna al riepilogo da cui è partita la correzione: quello iniziale (sezione 5) oppure quello finale (sezione 9 bis), senza saltare passaggi e senza salvare. Un valore non valido mostra `⚠️ Non ho capito il valore scritto. Riprova.` e ripete la richiesta. La correzione della categoria letta dall'AI non è più proposta: non viene inviata al portale.
+Dopo il nuovo valore il bot torna al riepilogo da cui è partita la correzione: quello iniziale (sezione 5) oppure quello finale (sezione 9 bis), senza saltare passaggi e senza salvare. Un valore non valido mostra `⚠️ Non ho capito il valore scritto. Riprova.` e ripete la richiesta. Una descrizione oltre 150 caratteri mostra `⚠️ La descrizione è troppo lunga: scrivila in massimo 150 caratteri.`; un importo fuori dai limiti mostra `⚠️ L’importo deve essere tra 0,01 € e 10.000,00 €.` La correzione della categoria letta dall'AI non è più proposta: non viene inviata al portale.
 
 ### 7 · Scelta della cassa
 

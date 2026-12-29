@@ -72,6 +72,7 @@ Il Doctor lavora su richiesta o quando il Manager rileva incoerenze rilevanti: n
 2. Inserisci lì token, ID autorizzati e credenziali: non inviarli in chat e non inserirli in GitHub.
 3. Inserisci `GEMINI_API_KEY` e, se vuoi, `GEMINI_MODEL` (default `gemini-1.5-flash`).
 4. Per l'uso normale lascia `DRY_RUN=false`; per una prova imposta esplicitamente `DRY_RUN=true` e verifica che Telegram mostri **Modalità PROVA**. Una scelta salvata nel menu Amministrazione prevale su questa variabile.
+5. Se devi registrare operazioni oltre 10.000 euro, aggiungi `MAX_AMOUNT_EUR` con il nuovo limite, scritto con sole cifre: per esempio `MAX_AMOUNT_EUR=25000`. Senza questa riga il limite è 10.000 euro.
 
 Il file `.env`, le ricevute e il database sono esclusi sia da Git sia dal contesto di creazione dell'immagine Docker.
 
@@ -105,9 +106,9 @@ Il bot legge token e ID dal file `.env`; non inviare quel file o le sue credenzi
 
 Per un'entrata senza ricevuta, qualunque utente autorizzato può premere **💰 Nuova entrata** nel menu principale (oppure scrivere `/entrata`):
 
-1. Scrivi la **descrizione** dell'operazione come normale messaggio.
+1. Scrivi la **descrizione** dell'operazione come normale messaggio, in massimo 150 caratteri.
 2. Scrivi la **data**, giorno-mese-anno: valgono `29-10-2026`, `29/10/2026`, `29.10.26`, `2 3 26` o `2-3-26` (anno `26` = `2026`). Resta accettato anche il formato ISO.
-3. Scrivi l'**importo**, ad esempio `12,50`. Un dato non valido viene richiesto di nuovo, senza cancellare alcuna risposta.
+3. Scrivi l'**importo**, ad esempio `12,50`: viene arrotondato ai centesimi e deve essere tra 0,01 € e 10.000 €. Un dato non valido viene richiesto di nuovo, senza cancellare alcuna risposta.
 4. Scegli cassa e tipologia: la direzione è già Entrata.
 5. Nel **riepilogo finale** premi **✅ Accetta** per salvare, oppure **✏️ Modifica** per cambiare data, importo, descrizione, cassa, tipologia o **nota** (massimo 150 caratteri, come nel portale, scritta come testo). Ogni modifica torna al riepilogo finale e non salva nulla finché non premi «Accetta». Per una prova senza salvataggio attiva prima **Modalità PROVA** da Amministrazione.
 6. **Quello stesso messaggio** su cui premi «Accetta» mostra «Sto inserendo…» mantenendo il riepilogo, poi l'esito e i dati; i pulsanti spariscono.
@@ -137,7 +138,7 @@ La coda resta salvata anche se il bot si riavvia. Se Telegram non consegna un fi
 
 ### Attesa dell'analisi immagini
 
-Il bot propone solo dati validati, da confermare prima della registrazione. Durante l'attesa aggiorna lo stesso messaggio ogni 30 secondi con una frase breve: prepara la foto, legge il testo e completa i dati. Non mostra nomi dei modelli, quote, frammenti della ricevuta o dettagli interni. Se la lettura è parziale, conserva i dati affidabili e chiede solo i campi mancanti.
+Il bot propone solo dati validati, da confermare prima della registrazione. Un nome del negozio troppo lungo viene accorciato a 150 caratteri, senza caratteri invisibili: il testo che vedi nel riepilogo è esattamente quello inviato al portale. Durante l'attesa aggiorna lo stesso messaggio ogni 30 secondi con una frase breve: prepara la foto, legge il testo e completa i dati. Non mostra nomi dei modelli, quote, frammenti della ricevuta o dettagli interni. Se la lettura è parziale, conserva i dati affidabili e chiede solo i campi mancanti.
 
 Il limite predefinito è **600 secondi (10 minuti)** per l'analisi, compresa la preparazione dell'immagine. Se scade o la risposta si interrompe, il file resta conservato e il bot chiede i dati a mano. `/start` e l'aiuto restano disponibili durante l'attesa.
 

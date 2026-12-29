@@ -1,6 +1,7 @@
 import unittest
 from datetime import date
 from decimal import Decimal
+from unittest.mock import patch
 
 from bilancio.client import (
     PortalExpense,
@@ -63,6 +64,31 @@ class BilancioClientModelTests(unittest.TestCase):
                 category=None,
                 notes=None,
             )
+
+    def test_normalizes_and_limits_description_and_amount(self) -> None:
+        def build(description: str = "Receipt", amount: str = "12.50") -> PortalExpense:
+            return PortalExpense(
+                transaction_date=date(2026, 10, 26),
+                description=description,
+                amount=Decimal(amount),
+                direction=TransactionDirection.EXPENSE,
+                account=self.account,
+                transaction_type=self.transaction_type,
+                unit=self.unit,
+                category=None,
+                notes=None,
+            )
+
+        expense = build("Pane \n e\u200b latte", "0.006")
+        self.assertEqual((expense.description, str(expense.amount)), ("Pane e latte", "0.01"))
+        self.assertEqual(len(build("x" * 150).description), 150)
+        with self.assertRaisesRegex(ValueError, "150"):
+            build("x" * 151)
+        for amount in ("0.004", "-1", "10000.01", "NaN", "Infinity"):
+            with self.subTest(amount=amount), self.assertRaisesRegex(ValueError, "amount"):
+                build(amount=amount)
+        with patch.dict("os.environ", {"MAX_AMOUNT_EUR": "20000"}):
+            self.assertEqual(build(amount="10000.01").amount, Decimal("10000.01"))
 
     def test_scout_year_changes_on_first_of_october(self) -> None:
         self.assertEqual(scout_year_label(date(2026, 9, 30)), "25-26")

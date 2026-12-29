@@ -152,6 +152,17 @@ class CsvExpenseParsingTests(unittest.TestCase):
         with self.assertRaisesRegex(CsvImportError, "non ha una descrizione"):
             read_expense_csv(path)
 
+    def test_rejects_long_description_and_amount_out_of_range(self) -> None:
+        for overrides, message in (
+            ({"nota": "x" * 151}, "riga 2 è troppo lunga.*150 caratteri"),
+            ({"importo": "0,004"}, "riga 2 deve essere tra 0,01 e 10000,00 euro"),
+            ({"importo": "-10000,01"}, "riga 2 deve essere tra 0,01 e 10000,00 euro"),
+        ):
+            with self.subTest(message=message):
+                path = self._write_csv([self._row(**overrides)])
+                with self.assertRaisesRegex(CsvImportError, message):
+                    read_expense_csv(path)
+
     def test_normalizes_amount_sign_from_transaction_type(self) -> None:
         path = self._write_csv(
             [

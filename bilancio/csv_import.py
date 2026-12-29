@@ -23,8 +23,15 @@ from bilancio.client import (
     TransactionDirection,
     scout_year_label,
 )
+from bilancio.limits import (
+    DESCRIPTION_MAX_LENGTH,
+    MIN_AMOUNT,
+    AmountOutOfRange,
+    check_amount,
+    clean_text,
+)
 from bilancio.playwright_client import PlaywrightBilancioClient
-from config import ConfigurationError, Settings
+from config import ConfigurationError, Settings, max_amount_eur
 
 
 class CsvImportError(ValueError):
@@ -154,17 +161,22 @@ def _parse_row(
         )
 
     transaction_date = _parse_date(values["data"], row_number)
-    amount = abs(_parse_amount(values["importo"], row_number))
+    amount = _parse_amount(values["importo"], row_number)
     signed_amount = (
         amount
         if direction is TransactionDirection.INCOME
         else -amount
     )
 
-    description = values["nota"].strip()
+    description = clean_text(values["nota"])
     if not description:
         raise CsvImportError(
             f"La riga {row_number} non ha una descrizione nel campo nota."
+        )
+    if len(description) > DESCRIPTION_MAX_LENGTH:
+        raise CsvImportError(
+            f"La descrizione della riga {row_number} è troppo lunga: "
+            f"scrivila in massimo {DESCRIPTION_MAX_LENGTH} caratteri."
         )
 
     account_reference = values["cassa"].strip()
@@ -247,7 +259,13 @@ def _parse_amount(value: str, row_number: int) -> Decimal:
         raise CsvImportError(
             f"L'importo della riga {row_number} deve essere diverso da zero."
         )
-    return amount
+    try:
+        return check_amount(abs(amount))
+    except AmountOutOfRange as error:
+        limits = f"{MIN_AMOUNT} e {max_amount_eur():.2f}".replace(".", ",")
+        raise CsvImportError(
+            f"L'importo della riga {row_number} deve essere tra {limits} euro."
+        ) from error
 
 
 def _resolve_accounting_voice(value: str, row_number: int) -> str:
@@ -496,13 +514,14 @@ async def _run_import(
     show_browser: bool,
     accounting_voice_override: str | None,
 ) -> int:
+    # The limits checked while reading the rows come from the same configuration.
+    load_dotenv(dotenv_path=Path.cwd() / ".env")
     rows = read_expense_csv(
         csv_path,
         accounting_voice_override=accounting_voice_override,
     )
     print(_summary(rows))
 
-    load_dotenv(dotenv_path=Path.cwd() / ".env")
     settings = Settings.from_env()
     if (
         settings.bilancio_url is None

@@ -102,6 +102,30 @@ class ReceiptSchemaTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ReceiptParseError):
                 parse_analysis_json(invalid)
 
+    def test_long_or_doctored_merchant_becomes_one_short_visible_line(self) -> None:
+        for raw, expected in (
+            ("Bar\\n\\u0000Sport\\u202e\\u200b srl", "Bar Sport srl"),
+            ("Negozio " + "parola " * 60, ("Negozio " + "parola " * 60)[:147].strip()),
+            ("x" * 400, "x" * 150),
+            ("\\u200b\\n", None),
+        ):
+            with self.subTest(expected=expected):
+                document = f'{{"merchant":"{raw}","confidence":0.9}}'
+                for parse in (parse_analysis_json, parse_receipt_json):
+                    self.assertEqual(parse(document).merchant, expected)
+
+    def test_amount_is_rounded_to_cents_before_the_range_check(self) -> None:
+        for raw, expected in (("0.006", "0.01"), ("12.345", "12.34"), ("10000.004", "10000.00")):
+            with self.subTest(raw=raw):
+                document = f'{{"total_amount":{raw},"confidence":0.9}}'
+                self.assertEqual(str(parse_analysis_json(document).total_amount), expected)
+        for raw in ("0.004", "10000.01", "1e30", '"NaN"', '"Infinity"'):
+            with self.subTest(raw=raw):
+                document = f'{{"total_amount":{raw},"confidence":0.9}}'
+                for parse in (parse_analysis_json, parse_receipt_json):
+                    with self.assertRaises(ReceiptParseError):
+                        parse(document)
+
 
 if __name__ == "__main__":
     unittest.main()

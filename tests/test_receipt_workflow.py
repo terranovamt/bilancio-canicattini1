@@ -244,7 +244,7 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["missing_fields"], ["date"])
         expense = self.database.get_expense(data["expense_id"])
         self.assertEqual(expense.payload["merchant"], "Synthetic")
-        self.assertEqual(expense.payload["total_amount"], "12")
+        self.assertEqual(expense.payload["total_amount"], "12.00")
         self.assertTrue(Path(expense.payload["pending_path"]).is_file())
         self.assertIn(texts.MISSING_DATE, message.reply_text.await_args.args[0])
         self.assertEqual(portal.submitted, [])
@@ -1790,6 +1790,60 @@ class ReceiptWorkflowTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(message=message, effective_user=user), SimpleNamespace()
         )
         return message
+
+    async def test_confirmed_description_is_exactly_what_is_sent(self) -> None:
+        hidden = "AGGIUNTA NASCOSTA"
+        self.analyzer.receipt = ReceiptData(
+            date=date(2026, 10, 26),
+            merchant="Negozio\n\u202e" + "parola " * 30 + hidden,
+            total_amount=Decimal("12.50"),
+            confidence=0.95,
+        )
+        portal = FakeBilancioClient()
+        workflow, user, summary = await self._receipt_to_final_summary(portal)
+        shown = summary.edit_message_text.await_args.args[0]
+        await self._tap(workflow, user, "receipt:save")
+        sent = portal.submitted[0][0].description
+        self.assertLessEqual(len(sent), 150)
+        self.assertNotIn(hidden, sent)
+        self.assertIn(texts.MERCHANT_LINE.format(value=sent), shown.splitlines())
+
+    async def test_long_description_of_an_older_version_is_confirmed_again(self) -> None:
+        portal = FakeBilancioClient()
+        workflow, user, _ = await self._receipt_to_final_summary(portal)
+        expense_id = self.database.get_conversation_state(user.id)[1]["expense_id"]
+        payload = self.database.get_expense(expense_id).payload
+        self.database.update_expense_payload(expense_id, {**payload, "merchant": "x" * 400})
+
+        again = await self._tap(workflow, user, "receipt:save")
+
+        self.assertEqual(portal.submitted, [])
+        shown = again.edit_message_text.await_args.args[0]
+        self.assertIn(texts.FINAL_SUMMARY_TITLE, shown)
+        self.assertIn(texts.MERCHANT_LINE.format(value="x" * 150), shown.splitlines())
+        await self._tap(workflow, user, "receipt:save")
+        self.assertEqual(portal.submitted[0][0].description, "x" * 150)
+
+    async def test_typed_values_out_of_the_limits_are_explained_and_asked_again(self) -> None:
+        workflow, user, _ = await self._receipt_to_final_summary(FakeBilancioClient())
+        for field, value, expected in (
+            ("merchant", "x" * 151, "massimo 150 caratteri"),
+            ("total_amount", "0,004", "tra 0,01 € e 10.000,00 €"),
+            ("total_amount", "10.000,01", "tra 0,01 € e 10.000,00 €"),
+            ("total_amount", "NaN", "tra 0,01 € e 10.000,00 €"),
+        ):
+            with self.subTest(value=value):
+                await self._tap(workflow, user, "receipt:modify")
+                await self._tap(workflow, user, f"receipt:edit:{field}")
+                refused = await self._type_text(workflow, user, value)
+                self.assertIn(expected, refused.reply_text.await_args.args[0])
+                self.assertEqual(
+                    self.database.get_conversation_state(user.id)[0], "awaiting_edit"
+                )
+                await self._tap(workflow, user, "receipt:back")
+        expense_id = self.database.get_conversation_state(user.id)[1]["expense_id"]
+        payload = self.database.get_expense(expense_id).payload
+        self.assertEqual((payload["merchant"], payload["total_amount"]), ("Negozio", "12.50"))
 
     async def test_complete_ai_fields_need_one_confirmation_without_field_prompts(self) -> None:
         portal = FakeBilancioClient()

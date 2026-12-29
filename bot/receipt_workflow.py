@@ -31,6 +31,7 @@ from bilancio.client import (
     default_unit_for_account,
     scout_year_label,
 )
+from bilancio.limits import check_amount, check_description, clean_text
 from bot import messages as texts
 from config import Settings
 from db.database import Database
@@ -715,9 +716,10 @@ class ReceiptWorkflow:
         if state == "manual_entry_data":
             try:
                 updated = self._parse_manual_entry(expense.payload, message.text)
-            except ValueError:
+            except ValueError as error:
+                problem = texts.invalid_value_text(error)
                 await message.reply_text(
-                    texts.MANUAL_FORMAT
+                    texts.MANUAL_FORMAT if problem == texts.MANUAL_FORM_INVALID else problem
                 )
                 return
             await asyncio.to_thread(
@@ -759,10 +761,10 @@ class ReceiptWorkflow:
         try:
             updated = self._apply_user_value(payload, field_name, message.text or "")
             self._receipt_from_payload(updated)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as error:
             await self._show_manual_form(
                 message, user_id, "awaiting_receipt_data", state_data, payload,
-                field_name, invalid=True,
+                field_name, problem=texts.invalid_value_text(error),
             )
             return
         await asyncio.to_thread(self._database.update_expense_payload, expense_id, updated)
@@ -803,9 +805,10 @@ class ReceiptWorkflow:
         try:
             updated = self._apply_user_value(payload, field_name, message.text or "")
             self._receipt_from_payload(updated)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as error:
             await self._show_manual_form(
-                message, user_id, "awaiting_edit", state_data, payload, field_name, invalid=True
+                message, user_id, "awaiting_edit", state_data, payload, field_name,
+                problem=texts.invalid_value_text(error),
             )
             return
         await asyncio.to_thread(self._database.update_expense_payload, expense_id, updated)
@@ -839,7 +842,7 @@ class ReceiptWorkflow:
         state_data: dict[str, object],
         payload: dict[str, object],
     ) -> None:
-        notes_text = (message.text or "").strip()
+        notes_text = clean_text(message.text or "")
         if len(notes_text) > _NOTES_MAX_LENGTH:
             await message.reply_text(
                 texts.NOTES_TOO_LONG.format(limit=_NOTES_MAX_LENGTH),
@@ -1266,15 +1269,15 @@ class ReceiptWorkflow:
         payload: dict[str, object],
         field_name: str | None,
         *,
-        invalid: bool = False,
+        problem: str | None = None,
         user_id: int | None = None,
         prompt: str | None = None,
     ) -> str:
         if prompt is None:
             prompt = _MANUAL_EDIT_PROMPTS.get(field_name, "") if field_name else ""
         text = prompt
-        if invalid:
-            text = texts.MANUAL_FORM_INVALID + "\n\n" + text
+        if problem:
+            text = problem + "\n\n" + text
         value = payload.get(field_name) if field_name else None
         if value is not None:
             if field_name == "date":
@@ -1322,14 +1325,14 @@ class ReceiptWorkflow:
         payload: dict[str, object],
         field_name: str | None,
         *,
-        invalid: bool = False,
+        problem: str | None = None,
     ) -> None:
         data = {**state_data}
         if state == "awaiting_receipt_data":
             data["input_field"] = field_name
         await self._save_state(user_id, state, data)
         text = self._manual_form_text(
-            payload, field_name, invalid=invalid, user_id=user_id,
+            payload, field_name, problem=problem, user_id=user_id,
             prompt=self._field_prompt(payload, field_name, state, data),
         )
         try:
@@ -1965,6 +1968,14 @@ class ReceiptWorkflow:
     ) -> None:
         message = getattr(update, "effective_message", None) or update.message
         if message is None:
+            return
+        merchant = payload.get("merchant")
+        if isinstance(merchant, str) and merchant != texts.description_text(payload):
+            # Saved by a version without limits: confirm again the text that will be sent.
+            payload["merchant"] = texts.description_text(payload)
+            await self._show_final_summary(
+                user_id, payload, state_data, getattr(update, "callback_query", None) or message
+            )
             return
         async def send(text: str) -> None:
             details = self._operation_details(payload, state_data)
@@ -2666,9 +2677,10 @@ class ReceiptWorkflow:
                 amount = Decimal(normalized)
             except InvalidOperation as error:
                 raise ValueError("Amount is invalid") from error
-            if not amount.is_finite() or amount <= 0:
-                raise ValueError("Amount must be positive")
-            updated[field_name] = str(amount)
+            updated[field_name] = str(check_amount(amount))
+            return updated
+        if field_name == "merchant":
+            updated[field_name] = check_description(value)
             return updated
         if field_name == "suggested_category" and value == "-":
             updated[field_name] = None

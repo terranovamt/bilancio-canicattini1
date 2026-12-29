@@ -494,8 +494,6 @@ class PlaywrightBilancioClient:
                 "AGESCI requires a transaction type for real submissions"
             )
         unit = expense.unit or default_unit_for_account(expense.account)
-        # Ledger rows are compared with repeated spaces collapsed.
-        expense = replace(expense, description=" ".join(expense.description.split()))
         expense_to_submit = replace(expense, unit=unit)
 
         async def fill_form(page: Page) -> PortalSubmissionResult:

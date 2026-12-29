@@ -8,6 +8,15 @@ from typing import Mapping
 from zoneinfo import ZoneInfo
 
 from bilancio.client import PortalLoginRejected, PortalOperationsBlocked, PortalRejected
+from bilancio.limits import (
+    DESCRIPTION_MAX_LENGTH,
+    MIN_AMOUNT,
+    AmountOutOfRange,
+    DescriptionTooLong,
+    clean_text,
+    shorten_description,
+)
+from config import max_amount_eur
 
 GEMINI_NOTICES = {
     "using_model": "Gemini · provo {model}.",
@@ -378,6 +387,8 @@ MANUAL_FORM_AMOUNT = "💶 Importo: {value}"
 MANUAL_FORM_AMOUNT_TYPING = "{value} € ✏️"
 MANUAL_FORM_EMPTY = "da inserire"
 MANUAL_FORM_INVALID = "⚠️ Non ho capito il valore scritto. Riprova."
+AMOUNT_OUT_OF_RANGE = "⚠️ L’importo deve essere tra {minimum} e {maximum}."
+DESCRIPTION_TOO_LONG = "⚠️ La descrizione è troppo lunga: scrivila in massimo {limit} caratteri."
 MANUAL_FORM_NEXT = "👉 {prompt}"
 MANUAL_FORM_FOOTER = (
     "Poi sceglierai cassa e tipologia e controllerai il riepilogo: registro solo con «Accetta»."
@@ -687,7 +698,24 @@ EXPENSE_LABEL = "uscita"
 
 
 def safe_text(value: object, limit: int = 200) -> str:
-    return " ".join(str(value).split())[:limit] if value is not None else ""
+    return clean_text(str(value))[:limit] if value is not None else ""
+
+
+def description_text(payload: Mapping[str, object]) -> str:
+    """Return the description exactly as it is sent to the portal."""
+    value = payload.get("merchant")
+    return shorten_description(str(value)) if value is not None else ""
+
+
+def invalid_value_text(error: Exception) -> str:
+    """Explain why a typed value was refused."""
+    if isinstance(error, AmountOutOfRange):
+        return AMOUNT_OUT_OF_RANGE.format(
+            minimum=format_euro(MIN_AMOUNT), maximum=format_euro(max_amount_eur())
+        )
+    if isinstance(error, DescriptionTooLong):
+        return DESCRIPTION_TOO_LONG.format(limit=DESCRIPTION_MAX_LENGTH)
+    return MANUAL_FORM_INVALID
 
 
 def with_portal_reason(text: str, error: Exception | None) -> str:
@@ -742,7 +770,7 @@ def operation_details(
         (DATE_LINE, date_text(payload.get("date"))),
         (
             DESCRIPTION_LINE if payload.get("manual_entry") is True else MERCHANT_LINE,
-            safe_text(payload.get("merchant")),
+            description_text(payload),
         ),
     ):
         if value:
@@ -784,7 +812,7 @@ def manual_form(
     invalid: bool = False,
     amount_input: str | None = None,
 ) -> str:
-    description = safe_text(payload.get("merchant"))
+    description = description_text(payload)
     amount = (
         MANUAL_FORM_AMOUNT_TYPING.format(value=safe_text(amount_input))
         if amount_input

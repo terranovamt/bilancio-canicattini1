@@ -32,6 +32,11 @@ Creare un bot Telegram privato per un piccolo gruppo. Il bot riceve foto o PDF d
 
 ## Decisioni concordate
 
+- **29 dicembre 2026, limiti su descrizione e importo:** il nome del negozio letto dall'AI poteva essere lunghissimo, ma il riepilogo ne mostrava 200 caratteri e al portale arrivava tutto. Ora le regole sono solo in `bilancio/limits.py` e valgono per lettura AI, dati scritti, CSV, coda e invio al portale.
+  - **Descrizione:** una riga, senza caratteri di controllo o invisibili, massimo 150 caratteri. Quella letta dall'AI viene accorciata; quella scritta a mano o nel CSV viene rifiutata con un messaggio. Il testo confermato è quello inviato: un'operazione aperta con una versione precedente e ancora troppo lunga viene mostrata di nuovo prima di salvare.
+  - **Importo:** prima si arrotonda ai centesimi, poi deve essere tra 0,01 € e `MAX_AMOUNT_EUR` (predefinito 10.000 €).
+  - **Coda:** un'operazione già in coda che supera i nuovi limiti non viene inviata; dopo i tentativi previsti risulta da controllare.
+
 - **25 dicembre 2026, automazione del portale che si bloccava:** l'utente segnala che Playwright non funziona e si pianta. Il codice pubblico dell'interfaccia del portale (invariato dal 16 gennaio 2026) è stato letto senza accedere, e i difetti sono stati riprodotti su una replica locale con la stessa versione di Quasar, anche dentro l'immagine Docker di produzione:
   - **Importo:** il campo del portale sposta il cursore subito dopo il focus. Con il browser in inglese, come nel container, «12.50» diventava «2.50»: il bot non salvava, aspettava 20 secondi e metteva in coda. Con Chrome in italiano sul PC non succede. Ora si digita solo dopo quel passaggio, con verifica e nuovo tentativo.
   - **Blocco permanente:** le letture della pagina non hanno un limite di tempo, quindi una pagina ferma teneva occupato il portale fino al riavvio del bot. Ora ogni tentativo dura al massimo 180 secondi e il browser viene sempre chiuso, con un limite separato: una chiusura lenta non trasforma una spesa salvata in un errore.

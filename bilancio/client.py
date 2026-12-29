@@ -7,6 +7,8 @@ from decimal import Decimal
 from enum import Enum
 from typing import Protocol
 
+from bilancio.limits import check_amount, check_description
+
 
 class TransactionDirection(str, Enum):
     INCOME = "entrata"
@@ -91,10 +93,8 @@ class PortalExpense:
     accounting_voice: str = "Voci Scout"
 
     def __post_init__(self) -> None:
-        if not self.description.strip():
-            raise ValueError("description must not be empty")
-        if not self.amount.is_finite() or self.amount <= 0:
-            raise ValueError("amount must be a finite positive value")
+        object.__setattr__(self, "description", check_description(self.description))
+        object.__setattr__(self, "amount", check_amount(self.amount))
         if self.accounting_voice not in ACCOUNTING_VOICE_OPTIONS:
             raise ValueError("accounting_voice must be a supported AGESCI voice")
 

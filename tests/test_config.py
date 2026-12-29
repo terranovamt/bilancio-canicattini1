@@ -108,6 +108,13 @@ class SettingsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigurationError, "GEMINI_TIMEOUT_SECONDS"):
                     Settings.from_env(self.environ)
 
+    def test_rejects_invalid_maximum_amount(self) -> None:
+        for value in ("0", "-5", "abc", "NaN", "Infinity"):
+            with self.subTest(value=value):
+                self.environ["MAX_AMOUNT_EUR"] = value
+                with self.assertRaisesRegex(ConfigurationError, "MAX_AMOUNT_EUR"):
+                    Settings.from_env(self.environ)
+
     def test_defaults_model_when_key_is_set(self) -> None:
         self.environ["GEMINI_API_KEY"] = "test-key"
         settings = Settings.from_env(self.environ)
